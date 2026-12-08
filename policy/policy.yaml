@@ -10,7 +10,7 @@
 # rather than guessing, so keep this file to plain nested maps, lists of maps,
 # and simple scalars.
 
-policy_version: "0.1.0"
+policy_version: "0.2.0"
 
 # Tiers, ordered cheapest -> strongest. A "floor" names a minimum tier, and a
 # step-up/step-down moves by whole tiers along this list.
@@ -28,9 +28,13 @@ providers:
     cache_ttl_measured_from: request_start
     cache_read_multiplier: 0.1
     cache_write_multiplier: 1.25
-    # E1 measured cached_tokens = 0 on identical 1,598-token prefixes, so these
-    # multipliers are unvalidated here and come from the published Anthropic
-    # figures in REFERENCES.md. KNOWN_GAPS G5.
+    # Multipliers are the published Anthropic figures (REFERENCES.md) and are
+    # unvalidated on this gateway. KNOWN_GAPS G5.
+    #
+    # Provider-level DEFAULT only. Caching turned out to be per-model here
+    # (E7): liquid reports cache reads, nvidia does not. Each model may
+    # override with its own `cache_observed`, which is what the estimator
+    # reads. Fixes KNOWN_GAPS G17.
     cache_observed: false
 
 # The pool. `id` is what goes to the provider; `tier` places it on the ladder.
@@ -52,6 +56,9 @@ models:
     price_stand_in_for: "liquid/lfm-3-1.7b"
     input_usd_per_mtok: 0.08
     output_usd_per_mtok: 0.20
+    # Observed reporting real cache reads through Pi: 1280 then 1536 tokens,
+    # a 74% hit rate over six calls (observations/E7).
+    cache_observed: true
 
   - name: mid
     tier: mid
@@ -64,6 +71,8 @@ models:
     price_stand_in_for: "particle-ai/particle-1"
     input_usd_per_mtok: 0.07
     output_usd_per_mtok: 0.50
+    # Never measured: both E1 attempts were lost to upstream 429s (E6).
+    cache_observed: false
 
   - name: strong
     tier: strong
@@ -76,6 +85,9 @@ models:
     price_stand_in_for: "nvidia/nemotron-3-ultra-550b-a55b"
     input_usd_per_mtok: 0.25
     output_usd_per_mtok: 2.00
+    # cached_tokens stayed 0 across byte-identical 1,598-token prefixes (E1)
+    # and across 3 calls in the end-to-end run (E7).
+    cache_observed: false
 
 # WHEN a decision is applied. E4 established that pi.setModel takes effect at
 # the NEXT LLM call: the call in flight is unaffected because
@@ -97,6 +109,16 @@ floors:
   - path_glob: "auth/**"
     min_tier: strong
     reason: "Authentication and session handling. Mistakes become security holes."
+
+# How hard a floor is.
+#
+# A floor-mandated upgrade bypasses the switch gates above. If a switch budget
+# or a break-even test could block it, the session would keep running below a
+# floor and the floor would be advisory rather than a floor. Set to false to
+# make floors advisory -- then `payments/` could run on the cheap model once
+# the switch budget is spent.
+floors_enforcement:
+  mandatory_bypasses_switch_gating: true
 
 # Step-up. Each hysteresis rule needs its threshold met before firing, so one
 # bad command does not move the model.
@@ -145,6 +167,15 @@ switching:
   # router did nothing" is always distinguishable from "the router chose to
   # stay".
   log_blocked_switches: true
+  # Which switches the break-even test may veto.
+  #
+  # downgrades_only: a dearer model never repays its cache re-warm on cost, so
+  # applying the break-even veto to an upgrade would disable step-up entirely.
+  # An upgrade is justified by a signal or a floor, never by cost; cost is
+  # still priced and traced for it, but it is not a veto.
+  # Set to "all" to let cost veto upgrades too. Not recommended: it leaves the
+  # router unable to escape a failing cheap model while the cache is warm.
+  breakeven_applies_to: downgrades_only
 
 # Effort is never touched. On Anthropic an effort change invalidates the
 # messages cache, and we have no measurement to justify paying that

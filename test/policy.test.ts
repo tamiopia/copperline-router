@@ -28,6 +28,8 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		"    input_usd_per_mtok: 1",
 		"    output_usd_per_mtok: 1",
 		...floorLines,
+		"floors_enforcement:",
+		"  mandatory_bypasses_switch_gating: true",
 		"step_up:",
 		"  immediate:",
 		"    - invalid_tool_call",
@@ -42,6 +44,7 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		"  max_switches_per_task: 3",
 		"  min_calls_between_switches: 2",
 		"  block_when_warm_and_below_breakeven: true",
+		"  breakeven_applies_to: downgrades_only",
 		"effort:",
 		"  mode: never_change",
 		"provider_errors:",
@@ -60,7 +63,7 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.1.0");
+	assert.equal(p.policy_version, "0.2.0");
 	assert.deepEqual(p.tiers, ["cheap", "mid", "strong"]);
 	assert.equal(p.models.length, 3);
 	assert.equal(p.effort.mode, "never_change");

@@ -266,6 +266,8 @@ export class Router {
 				cache_warm: est.cache_warm,
 				stay_cost: est.stay_cost,
 				switch_cost: est.switch_cost,
+				stay_cost_per_call: est.stay_cost_per_call,
+				switch_cost_per_call: est.switch_cost_per_call,
 				unit: est.unit,
 				// null, not MAX_SAFE_INTEGER: "9007199254740991 calls" reads as
 				// a computed number when it means "switching never repays".

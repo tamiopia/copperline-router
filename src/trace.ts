@@ -43,6 +43,8 @@ export interface TraceEstimate {
 	cache_warm: boolean;
 	stay_cost: number;
 	switch_cost: number;
+	stay_cost_per_call?: number;
+	switch_cost_per_call?: number;
 	unit: string;
 	break_even_calls?: number | null;
 	never_breaks_even?: boolean;

@@ -46,7 +46,22 @@ export function explainRecord(r: TraceRecord): string {
 	parts.push(`call ${r.call_index}: ${r.engine} suggested ${r.engine_output.model} (confidence ${r.engine_output.confidence}) because ${r.engine_output.reason}.`);
 
 	if (d.switched) {
-		parts.push(`Switched ${d.from_model} -> ${d.to_model}${d.mandatory ? " (mandatory: a floor required it)" : ""}.`);
+		// An upgrade is a quality decision, not a saving, so say so in those
+		// terms and put the price of the choice next to it. Reporting an
+		// upgrade the same way as a downgrade invites the reader to think the
+		// router is trying and failing to save money.
+		const e = r.estimate;
+		const isUpgrade = e != null && e.switch_cost_per_call != null && e.stay_cost_per_call != null && e.switch_cost_per_call > e.stay_cost_per_call;
+		if (isUpgrade) {
+			const why = r.rule_fired?.startsWith("floor:") || d.mandatory ? "a floor required it" : (r.engine_output?.reason ?? r.rule_fired ?? "signals");
+			parts.push(`Stepped up for quality: ${why}. This call costs ~${usd(e!.switch_cost_per_call!)} instead of ~${usd(e!.stay_cost_per_call!)} (estimate).`);
+			parts.push(`Switched ${d.from_model} -> ${d.to_model}${d.mandatory ? " (mandatory)" : ""}.`);
+		} else {
+			parts.push(`Switched ${d.from_model} -> ${d.to_model}${d.mandatory ? " (mandatory: a floor required it)" : ""}.`);
+			if (e?.switch_cost_per_call != null && e?.stay_cost_per_call != null) {
+				parts.push(`Stepped down to save: this call costs ~${usd(e.switch_cost_per_call)} instead of ~${usd(e.stay_cost_per_call)} (estimate).`);
+			}
+		}
 	} else if (d.blocked_by) {
 		parts.push(`Wanted ${d.wanted_model} but stayed on ${d.to_model}, blocked by ${d.blocked_by}.`);
 	} else {

@@ -41,6 +41,9 @@ export interface CostEstimate {
 	cold_cache_reason: string | null;
 	stay_cost: number;
 	switch_cost: number;
+	/** Cost of ONE steady-state call on each side, for per-call explanations. */
+	stay_cost_per_call: number;
+	switch_cost_per_call: number;
 	/** Remaining calls needed before switching is cheaper than staying. */
 	break_even_calls: number;
 	/** True when switching never pays off at any call count. */
@@ -128,11 +131,15 @@ export function estimate(policy: Policy, inputs: CostInputs): CostEstimate {
 		cold_cache_reason: reason,
 		stay_cost: stay,
 		switch_cost: sw,
+		stay_cost_per_call: perStay,
+		switch_cost_per_call: perSwitch,
 		break_even_calls: never ? Number.MAX_SAFE_INTEGER : breakEven,
 		never_breaks_even: never,
 		unit: `usd-estimate@${from.price_basis}-prices`,
 		prices_are_stand_in: from.price_basis === "stand-in" || to.price_basis === "stand-in",
-		cache_observed: provFrom.cache_observed && provTo.cache_observed,
+		// Model-level overrides the provider default: caching is per-model on
+		// this gateway (E7 — liquid caches, nvidia does not). G17.
+		cache_observed: (from.cache_observed ?? provFrom.cache_observed) && (to.cache_observed ?? provTo.cache_observed),
 	};
 }
 

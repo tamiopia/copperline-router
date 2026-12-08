@@ -24,6 +24,8 @@ export interface PolicyModel {
 	price_stand_in_for: string | null;
 	input_usd_per_mtok: number;
 	output_usd_per_mtok: number;
+	/** Overrides the provider default; caching is per-model here (E7, G17). */
+	cache_observed?: boolean;
 }
 
 export interface ProviderPolicy {
@@ -76,7 +78,10 @@ export interface Policy {
 		/** Prior for the break-even test; see the note in policy.yaml. */
 		expected_total_calls_per_task: number;
 		expected_output_tokens_per_call: number;
+		/** "downgrades_only" | "all" — which switches cost may veto. */
+		breakeven_applies_to: string;
 	};
+	floors_enforcement: { mandatory_bypasses_switch_gating: boolean };
 	effort: { mode: string };
 	context_integrity: {
 		edit_request_prefix: boolean;
@@ -155,6 +160,7 @@ export function loadPolicyFromString(src: string): Policy {
 	must(root.effort as YamlValue, "effort");
 	must(root.provider_errors as YamlValue, "provider_errors");
 	must(root.engines as YamlValue, "engines");
+	must(root.floors_enforcement as YamlValue, "floors_enforcement");
 
 	const engines = asRecord(root.engines as YamlValue, "engines");
 	const active = String(must(engines.active, "engines.active"));
@@ -166,6 +172,54 @@ export function loadPolicyFromString(src: string): Policy {
 	policy.floors = floors;
 	return policy;
 }
+
+/**
+ * Every policy key the TypeScript actually consults, as dotted paths.
+ *
+ * The point is CLAUDE.md #8: no rule may live in code that is not in the YAML.
+ * `test/policy-coverage.test.ts` asserts each of these resolves in the parsed
+ * policy, so adding a code path gated on a new key fails the suite until the
+ * key is declared in policy.yaml (and therefore appears in POLICY.md).
+ */
+export const POLICY_KEYS_READ_BY_CODE: string[] = [
+	"policy_version",
+	"tiers",
+	"models",
+	"providers",
+	"decision_point.apply_between_calls",
+	"decision_point.decide_inside_before_provider_request",
+	"floors",
+	"floors_enforcement.mandatory_bypasses_switch_gating",
+	"step_up.immediate",
+	"step_up.hysteresis.failed_commands_in_a_row",
+	"step_up.hysteresis.failing_test_runs_in_a_row",
+	"step_up.hysteresis.same_file_edits",
+	"step_up.hysteresis.turns_without_progress",
+	"step_up.max_tiers_per_step",
+	"step_down.clean_turns_required",
+	"step_down.max_tiers_per_step",
+	"step_down.never_below_floor",
+	"switching.max_switches_per_task",
+	"switching.min_calls_between_switches",
+	"switching.block_when_warm_and_below_breakeven",
+	"switching.breakeven_applies_to",
+	"switching.expected_total_calls_per_task",
+	"switching.expected_output_tokens_per_call",
+	"switching.cold_cache_triggers",
+	"switching.log_blocked_switches",
+	"effort.mode",
+	"context_integrity.edit_request_prefix",
+	"provider_errors.max_retries",
+	"provider_errors.honour_retry_after",
+	"provider_errors.fallback_min_tier",
+	"provider_errors.counts_as_switch",
+	"engines.active",
+	"engines.available",
+	"engines.rules.default_tier",
+	"engines.rules.strong_keywords",
+	"engines.rules.cheap_keywords",
+	"engines.hosted.enabled",
+];
 
 export function tierIndex(policy: Policy, tier: string): number {
 	const i = policy.tiers.indexOf(tier);
@@ -340,8 +394,10 @@ export function applyPolicy(
 		return { from_model: from, to_model: current.name, effort: null, switched: false, blocked_by: null, wanted_model: null, rule_fired: rule, mandatory: false };
 	}
 
-	// Gating. Mandatory (floor) switches skip it by design.
-	if (!mandatory) {
+	// Gating. Whether a floor-mandated switch skips it is a POLICY choice, read
+	// from floors_enforcement.mandatory_bypasses_switch_gating, not assumed here.
+	const floorsBypass = policy.floors_enforcement?.mandatory_bypasses_switch_gating === true;
+	if (!(mandatory && floorsBypass)) {
 		if (sw.switchesSoFar >= policy.switching.max_switches_per_task) {
 			return blocked(from, current.name, target.name, `switch_budget_exhausted:${sw.switchesSoFar}/${policy.switching.max_switches_per_task}`, rule);
 		}
@@ -355,7 +411,9 @@ export function applyPolicy(
 		// cost. Cost is still priced and traced for upgrades — it is just not a
 		// veto.
 		const isDowngrade = tierIndex(policy, target.tier) < currentIdx;
-		if (isDowngrade && policy.switching.block_when_warm_and_below_breakeven && sw.cacheWarm && sw.expectedRemainingCalls < sw.breakEvenCalls) {
+		const breakevenScope = policy.switching.breakeven_applies_to ?? "downgrades_only";
+		const breakevenMayVeto = breakevenScope === "all" || (breakevenScope === "downgrades_only" && isDowngrade);
+		if (breakevenMayVeto && policy.switching.block_when_warm_and_below_breakeven && sw.cacheWarm && sw.expectedRemainingCalls < sw.breakEvenCalls) {
 			return blocked(
 				from,
 				current.name,

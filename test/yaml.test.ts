@@ -79,7 +79,7 @@ test("rejects duplicate keys", () => {
 test("parses the real policy/policy.yaml", () => {
 	const src = readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8");
 	const p = parseYaml(src) as any;
-	assert.equal(p.policy_version, "0.1.0");
+	assert.equal(p.policy_version, "0.2.0");
 	assert.deepEqual(p.tiers, ["cheap", "mid", "strong"]);
 	assert.equal(p.models.length, 3);
 	assert.equal(p.models[2].id, "nvidia/nemotron-3-ultra-550b-a55b:free");

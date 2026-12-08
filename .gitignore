@@ -32,6 +32,3 @@ runs/**/*.patch.raw
 .pi/*
 !.pi/extensions/
 !.pi/settings.json
-
-# Locally exported Windows root CAs (machine-specific TLS workaround)
-.certs/

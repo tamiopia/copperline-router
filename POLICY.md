@@ -2,7 +2,7 @@
 
 **Generated from `policy/policy.yaml` by `scripts/gen_policy_md.ts`. Do not edit by hand.**
 
-Policy version: `0.1.0`
+Policy version: `0.2.0`
 
 This is the readable view of the rules the running plugin obeys. The code
 reads the YAML at runtime, so if this document and the router ever disagree,
@@ -14,11 +14,11 @@ Cheapest to strongest: `cheap` -> `mid` -> `strong`
 
 ## Models
 
-| Tier | Name | Model id | Effort? | Context | Input $/Mtok | Output $/Mtok | Price basis |
-|---|---|---|---|---|---|---|---|
-| cheap | cheap | `liquid/lfm-3-1.7b:free` | no | 262,144 | 0.08 | 0.2 | stand-in (for `liquid/lfm-3-1.7b`) |
-| mid | mid | `particle-ai/particle-1:free` | yes | 1,048,576 | 0.07 | 0.5 | stand-in (for `particle-ai/particle-1`) |
-| strong | strong | `nvidia/nemotron-3-ultra-550b-a55b:free` | yes | 1,000,000 | 0.25 | 2 | stand-in (for `nvidia/nemotron-3-ultra-550b-a55b`) |
+| Tier | Name | Model id | Effort? | Context | Input $/Mtok | Output $/Mtok | Price basis | Cache observed? |
+|---|---|---|---|---|---|---|---|---|
+| cheap | cheap | `liquid/lfm-3-1.7b:free` | no | 262,144 | 0.08 | 0.2 | stand-in (for `liquid/lfm-3-1.7b`) | **yes** |
+| mid | mid | `particle-ai/particle-1:free` | yes | 1,048,576 | 0.07 | 0.5 | stand-in (for `particle-ai/particle-1`) | no |
+| strong | strong | `nvidia/nemotron-3-ultra-550b-a55b:free` | yes | 1,000,000 | 0.25 | 2 | stand-in (for `nvidia/nemotron-3-ultra-550b-a55b`) | no |
 
 3 of 3 models price as **stand-in**: the model we actually run is free, so the paid listing of the same model is used for estimates. Every figure derived from these is an estimate, never money spent.
 
@@ -42,6 +42,12 @@ Applied **after** the engine, so no engine output and no task text can go below 
 |---|---|---|
 | `payments/**` | strong | Money movement. A wrong edit here is a financial incident, not a failed test. |
 | `auth/**` | strong | Authentication and session handling. Mistakes become security holes. |
+
+## How hard a floor is
+
+A floor-mandated upgrade bypasses the switch gates: **yes**.
+
+If this were off, a spent switch budget or a warm-cache break-even test could block a floor-mandated upgrade, and the session would keep running below a floor — making the floor advisory rather than a floor.
 
 ## Step up
 
@@ -73,6 +79,7 @@ At most 1 tier(s) per step.
 - Cold-cache triggers: `idle_exceeds_ttl`, `after_compaction`, `new_subtask`
 - Every blocked switch is logged with its rule: yes
 - Break-even prior: 30 calls per task, 500 output tokens per call
+- Break-even may veto: `downgrades_only`. A dearer model never repays its cache re-warm on cost, so with `downgrades_only` an upgrade is never vetoed on cost grounds — it is justified by a signal or a floor. Cost is still priced and traced for it.
 
 ## Effort
 

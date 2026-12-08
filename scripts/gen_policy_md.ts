@@ -39,10 +39,11 @@ function render(p: Policy): string {
 
 	L.push("## Models");
 	L.push("");
-	L.push("| Tier | Name | Model id | Effort? | Context | Input $/Mtok | Output $/Mtok | Price basis |");
-	L.push("|---|---|---|---|---|---|---|---|");
+	L.push("| Tier | Name | Model id | Effort? | Context | Input $/Mtok | Output $/Mtok | Price basis | Cache observed? |");
+	L.push("|---|---|---|---|---|---|---|---|---|");
 	for (const m of p.models) {
-		L.push(`| ${m.tier} | ${m.name} | \`${m.id}\` | ${m.supports_effort ? "yes" : "no"} | ${m.context_tokens?.toLocaleString?.() ?? "?"} | ${m.input_usd_per_mtok} | ${m.output_usd_per_mtok} | ${m.price_basis}${m.price_stand_in_for ? ` (for \`${m.price_stand_in_for}\`)` : ""} |`);
+		const cache = m.cache_observed === undefined ? "(provider default)" : m.cache_observed ? "**yes**" : "no";
+		L.push(`| ${m.tier} | ${m.name} | \`${m.id}\` | ${m.supports_effort ? "yes" : "no"} | ${m.context_tokens?.toLocaleString?.() ?? "?"} | ${m.input_usd_per_mtok} | ${m.output_usd_per_mtok} | ${m.price_basis}${m.price_stand_in_for ? ` (for \`${m.price_stand_in_for}\`)` : ""} | ${cache} |`);
 	}
 	L.push("");
 	const standIns = p.models.filter((m) => m.price_basis === "stand-in");
@@ -80,6 +81,13 @@ function render(p: Policy): string {
 	}
 	L.push("");
 
+	L.push("## How hard a floor is");
+	L.push("");
+	L.push(`A floor-mandated upgrade bypasses the switch gates: **${p.floors_enforcement?.mandatory_bypasses_switch_gating ? "yes" : "no"}**.`);
+	L.push("");
+	L.push("If this were off, a spent switch budget or a warm-cache break-even test could block a floor-mandated upgrade, and the session would keep running below a floor — making the floor advisory rather than a floor.");
+	L.push("");
+
 	L.push("## Step up");
 	L.push("");
 	L.push(`Immediate, on first occurrence: ${(p.step_up.immediate ?? []).map((s) => `\`${s}\``).join(", ") || "none"}`);
@@ -109,6 +117,7 @@ function render(p: Policy): string {
 	L.push(`- Cold-cache triggers: ${(p.switching.cold_cache_triggers ?? []).map((t) => `\`${t}\``).join(", ") || "none"}`);
 	L.push(`- Every blocked switch is logged with its rule: ${p.switching.log_blocked_switches ? "yes" : "no"}`);
 	L.push(`- Break-even prior: ${p.switching.expected_total_calls_per_task} calls per task, ${p.switching.expected_output_tokens_per_call} output tokens per call`);
+	L.push(`- Break-even may veto: \`${p.switching.breakeven_applies_to}\`. A dearer model never repays its cache re-warm on cost, so with \`downgrades_only\` an upgrade is never vetoed on cost grounds — it is justified by a signal or a floor. Cost is still priced and traced for it.`);
 	L.push("");
 
 	L.push("## Effort");

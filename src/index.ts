@@ -75,11 +75,13 @@ export default function (pi: any) {
 
 	const router = new Router({ policy, engine: new RulesEngine(policy), trace, startModel: null });
 
+	/** Guards the pre-call-1 decision so it happens exactly once. */
+	let firstDecisionMade = false;
 	/** Turn-local progress tracking. */
 	let turnHadSuccessfulTool = false;
 	let turnHadErrorTool = false;
 
-	async function applyDecision(ctx: any, opts: { newSubtask?: boolean } = {}): Promise<void> {
+	async function applyDecision(ctx: any, opts: { newSubtask?: boolean; beforeFirstCall?: boolean } = {}): Promise<void> {
 		const outcome = router.decideForNextCall(opts);
 		if (!outcome || !outcome.decision.switched) return;
 		const target = modelByName(policy, outcome.decision.to_model);
@@ -115,10 +117,19 @@ export default function (pi: any) {
 		});
 	});
 
-	// Capture the task text without altering it.
-	pi.on("input", async (event: any) => {
+	// Capture the task text without altering it, then decide BEFORE call 1.
+	//
+	// Deciding here rather than in session_start is deliberate: the task text
+	// only exists once the user's input arrives, and the engine's main input is
+	// that text. session_start fires too early to route on anything but a
+	// default, which would spend call 1 on the wrong model.
+	pi.on("input", async (event: any, ctx: any) => {
 		const text = typeof event?.text === "string" ? event.text : typeof event?.content === "string" ? event.content : null;
 		if (text) router.setTaskText(text);
+		if (!firstDecisionMade) {
+			firstDecisionMade = true;
+			await applyDecision(ctx, { beforeFirstCall: true });
+		}
 		return undefined; // never transform the input
 	});
 
@@ -219,6 +230,7 @@ export default function (pi: any) {
 
 		// Decide here: the turn's outcome is known and the next provider
 		// request has not been built yet (E4).
+		firstDecisionMade = true;
 		await applyDecision(ctx);
 		return undefined; // never propose context entries
 	});
