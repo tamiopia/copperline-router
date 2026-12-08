@@ -75,11 +75,29 @@ export default function (pi: any) {
 
 	const router = new Router({ policy, engine: new RulesEngine(policy), trace, startModel: null });
 
+	/**
+	 * Tool arguments, captured at tool_execution_start and keyed by call id.
+	 *
+	 * tool_execution_end documents only toolCallId/toolName/result/isError, so
+	 * `event.args` is not reliably present there. Reading it from the end event
+	 * silently yielded "" and made every test run look like a plain command
+	 * failure — the exact silent misclassification KNOWN_GAPS G15 warned about,
+	 * confirmed by the G15 run.
+	 */
+	const toolArgs = new Map<string, any>();
+
 	/** Guards the pre-call-1 decision so it happens exactly once. */
 	let firstDecisionMade = false;
 	/** Turn-local progress tracking. */
 	let turnHadSuccessfulTool = false;
 	let turnHadErrorTool = false;
+	/**
+	 * Did any call in this turn actually return tokens? A turn whose every
+	 * provider call 429'd produced nothing, so counting it as a clean turn let
+	 * clean_turns climb during an outage and triggered a spurious step-down
+	 * (seen in the G15 run).
+	 */
+	let turnProducedTokens = false;
 
 	async function applyDecision(ctx: any, opts: { newSubtask?: boolean; beforeFirstCall?: boolean } = {}): Promise<void> {
 		const outcome = router.decideForNextCall(opts);
@@ -161,25 +179,41 @@ export default function (pi: any) {
 		}
 	});
 
+	pi.on("tool_execution_start", async (event: any) => {
+		const id = String(event?.toolCallId ?? "");
+		// `input` is the documented shape for built-in tools ({command, ...});
+		// `args` is carried by the start/update events. Keep whichever arrives.
+		if (id) toolArgs.set(id, event?.input ?? event?.args ?? {});
+	});
+
 	pi.on("tool_execution_end", async (event: any) => {
 		const name = String(event?.toolName ?? "");
+		const id = String(event?.toolCallId ?? "");
+		const a = event?.input ?? event?.args ?? toolArgs.get(id) ?? {};
+		if (id) toolArgs.delete(id);
 		const isError = Boolean(event?.isError);
 		if (isError) turnHadErrorTool = true;
 		else turnHadSuccessfulTool = true;
 
 		if (name === "bash" || name === "shell" || name === "run") {
-			const cmd = String(event?.args?.command ?? event?.args?.cmd ?? "");
+			const cmd = String(a?.command ?? a?.cmd ?? a?.script ?? "");
+			if (cmd === "") {
+				// Never classify blind: an unreadable command would otherwise be
+				// filed as a generic failure and quietly skew the signals.
+				console.error("[copperline] bash tool args unreadable; signal not recorded for this call");
+				return undefined;
+			}
 			if (TEST_HINT.test(cmd)) router.signalsView.recordTestRun(!isError);
 			else router.signalsView.recordCommand(!isError);
 		} else if (name === "edit" || name === "write" || name === "str_replace" || name === "apply_patch") {
-			const path = String(event?.args?.path ?? event?.args?.file_path ?? event?.args?.filename ?? "");
+			const path = String(a?.path ?? a?.file_path ?? a?.filename ?? "");
 			if (path) {
 				router.signalsView.recordEdit(path);
 				router.notePath(path);
 			}
 			if (isError) router.signalsView.recordCommand(false);
 		} else if (name === "read" || name === "cat") {
-			const path = String(event?.args?.path ?? event?.args?.file_path ?? "");
+			const path = String(a?.path ?? a?.file_path ?? "");
 			if (path) router.notePath(path);
 		}
 
@@ -196,6 +230,7 @@ export default function (pi: any) {
 		const u = event?.message?.usage ?? {};
 		const modelId = String(event?.message?.model ?? "");
 		const known = policy.models.find((m) => m.id === modelId);
+		if ((u.output ?? 0) > 0 || (u.input ?? 0) > 0) turnProducedTokens = true;
 		router.recordUsage({
 			cacheRead: u.cacheRead ?? 0,
 			cacheWrite: u.cacheWrite ?? 0,
@@ -223,10 +258,11 @@ export default function (pi: any) {
 	});
 
 	pi.on("turn_end", async (event: any, ctx: any) => {
-		const progress = turnHadSuccessfulTool || (!turnHadErrorTool && (event?.toolResults?.length ?? 0) === 0);
+		const progress = turnProducedTokens && (turnHadSuccessfulTool || (!turnHadErrorTool && (event?.toolResults?.length ?? 0) === 0));
 		router.signalsView.endTurn(progress);
 		turnHadSuccessfulTool = false;
 		turnHadErrorTool = false;
+		turnProducedTokens = false;
 
 		// Decide here: the turn's outcome is known and the next provider
 		// request has not been built yet (E4).

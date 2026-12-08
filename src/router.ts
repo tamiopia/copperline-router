@@ -125,7 +125,16 @@ export class Router {
 
 	recordUsage(u: CallUsage): void {
 		this.usage.push(u);
-		this.consecutiveProviderErrors = 0;
+		// Only a call that actually produced tokens counts as recovery.
+		//
+		// Pi emits a usage record even for a call that failed upstream, with
+		// every token count at zero. Treating that as success reset the
+		// consecutive-error count on every 429, so `retry_count` never passed
+		// max_retries and the provider fallback could never fire — the router
+		// would sit on a dead model forever. Found in the G15 run
+		// (observations/G15-signal-test.md).
+		const producedTokens = u.output > 0 || u.uncachedInput > 0 || u.cacheRead > 0 || u.cacheWrite > 0;
+		if (producedTokens) this.consecutiveProviderErrors = 0;
 	}
 
 	/**

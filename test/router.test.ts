@@ -278,3 +278,30 @@ test("/route describes observer records plainly instead of printing an empty eng
 	assert.match(text, /Observed, not decided here/);
 	assert.ok(!text.includes("no engine made no suggestion"));
 });
+
+// Regression guard for the bug the G15 run exposed: Pi emits a zero-token
+// usage record even for a call that failed upstream. Counting that as a
+// success reset the consecutive-error tally on every 429, so retry_count never
+// passed max_retries and the provider fallback never fired — the router would
+// stay on a dead model indefinitely.
+test("a zero-token usage record does not clear the provider-error tally", () => {
+	const { router } = build("cheap");
+	const err = { code: 429, limit_source: "upstream_provider_shared_pool" };
+	const zeroUsage = { cacheRead: 0, cacheWrite: 0, uncachedInput: 0, output: 0, costUsdFromProvider: null, model: "cheap" };
+
+	assert.equal(router.recordProviderError(err).retryCount, 1);
+	router.recordUsage(zeroUsage); // the failed call's empty usage record
+	assert.equal(router.recordProviderError(err).retryCount, 2, "tally must survive an empty usage record");
+	router.recordUsage(zeroUsage);
+	const third = router.recordProviderError(err);
+	assert.equal(third.retryCount, 3);
+	assert.equal(third.shouldFallback, true, "past max_retries of 2, so fall back");
+});
+
+test("a usage record with real tokens does clear the tally", () => {
+	const { router } = build("cheap");
+	const err = { code: 429, limit_source: "upstream_provider_shared_pool" };
+	assert.equal(router.recordProviderError(err).retryCount, 1);
+	router.recordUsage({ cacheRead: 0, cacheWrite: 0, uncachedInput: 1200, output: 40, costUsdFromProvider: 0, model: "cheap" });
+	assert.equal(router.recordProviderError(err).retryCount, 1, "a real success resets the tally");
+});
