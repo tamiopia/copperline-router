@@ -31,6 +31,17 @@ export interface CostInputs {
 	expectedOutputTokensPerCall: number;
 	compactionSinceLastCall?: boolean;
 	newSubtask?: boolean;
+	/**
+	 * Seconds since the TARGET model last served a call in this task, or null
+	 * if it has never served one.
+	 *
+	 * E2 measured that the cache is held per model and survives being switched
+	 * away from: liquid read 1536 of 1597 tokens after an intervening nvidia
+	 * call. So a return to a model still inside its TTL pays a READ, not a
+	 * write, and pricing it as a write made the estimator refuse exactly the
+	 * cheap switch it should take (KNOWN_GAPS G20).
+	 */
+	targetLastUsedSecondsAgo?: number | null;
 }
 
 export interface CostEstimate {
@@ -51,6 +62,10 @@ export interface CostEstimate {
 	unit: string;
 	prices_are_stand_in: boolean;
 	cache_observed: boolean;
+	/** True when the target model's own cached prefix is still inside its TTL. */
+	target_cache_warm: boolean;
+	/** Seconds since the target last served a call; null if never. */
+	target_last_used_s: number | null;
 }
 
 function perToken(usdPerMtok: number): number {
@@ -101,8 +116,18 @@ export function estimate(policy: Policy, inputs: CostInputs): CostEstimate {
 	// Staying pays a write only if the cache has gone cold.
 	const firstStay = (warm ? readFrom : writeFrom) + outCostFrom;
 	const perStay = readFrom + outCostFrom;
-	// Switching always pays a write on the new model's first call.
-	const firstSwitch = writeTo + outCostTo;
+	// Switching pays a write only when the TARGET is cold. A model used
+	// recently in this task still holds its own cached prefix (E2), so coming
+	// back to it is a read. Compaction and a new sub-task rewrite the prefix
+	// itself, so they make every model cold regardless of when it was used.
+	const targetAge = inputs.targetLastUsedSecondsAgo ?? null;
+	const targetCacheWarm =
+		targetAge !== null &&
+		prefix > 0 &&
+		targetAge <= provTo.cache_ttl_s &&
+		!inputs.compactionSinceLastCall &&
+		!inputs.newSubtask;
+	const firstSwitch = (targetCacheWarm ? readTo : writeTo) + outCostTo;
 	const perSwitch = readTo + outCostTo;
 
 	const stay = firstStay + (n - 1) * perStay;
@@ -140,6 +165,8 @@ export function estimate(policy: Policy, inputs: CostInputs): CostEstimate {
 		// Model-level overrides the provider default: caching is per-model on
 		// this gateway (E7 — liquid caches, nvidia does not). G17.
 		cache_observed: (from.cache_observed ?? provFrom.cache_observed) && (to.cache_observed ?? provTo.cache_observed),
+		target_cache_warm: targetCacheWarm,
+		target_last_used_s: targetAge,
 	};
 }
 

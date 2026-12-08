@@ -28,6 +28,9 @@ export interface PolicyModel {
 	output_usd_per_mtok: number;
 	/** Overrides the provider default; caching is per-model here (E7, G17). */
 	cache_observed?: boolean;
+	/** Absent means enabled. A disabled model is a record, not a target. */
+	enabled?: boolean;
+	disabled_reason?: string;
 }
 
 export interface ProviderPolicy {
@@ -49,6 +52,8 @@ export interface Policy {
 	tiers: string[];
 	providers: Record<string, ProviderPolicy>;
 	models: PolicyModel[];
+	/** Declared but disabled, kept for POLICY.md and for re-enabling. */
+	disabled_models: PolicyModel[];
 	decision_point: {
 		apply_between_calls: boolean;
 		takes_effect_on_call: string;
@@ -129,17 +134,32 @@ export function loadPolicyFromString(src: string): Policy {
 	const tiers = asArray(must(root.tiers as YamlValue, "tiers"), "tiers").map(String);
 	if (tiers.length === 0) throw new Error("policy: tiers must not be empty");
 
-	const models = asArray(must(root.models as YamlValue, "models"), "models").map((m) => {
+	// A disabled model keeps its entry (with the measurements that justify
+	// disabling it) but is not a routing target, so its tier need not appear in
+	// `tiers`. Validating its tier would force a tier with nothing in it, and a
+	// step-up aiming at an empty tier is worse than no step-up at all.
+	const allModels = asArray(must(root.models as YamlValue, "models"), "models").map((m) => {
 		const r = asRecord(m, "models[]");
 		const model = r as unknown as PolicyModel;
-		if (!tiers.includes(String(must(r.tier, "models[].tier")))) {
-			throw new Error(`policy: model "${String(r.name)}" has tier "${String(r.tier)}" which is not in tiers`);
-		}
 		must(r.id, `models[${String(r.name)}].id`);
 		must(r.input_usd_per_mtok, `models[${String(r.name)}].input_usd_per_mtok`);
 		must(r.output_usd_per_mtok, `models[${String(r.name)}].output_usd_per_mtok`);
+		must(r.tier, "models[].tier");
 		return model;
 	});
+	const models = allModels.filter((m) => m.enabled !== false);
+	const disabledModels = allModels.filter((m) => m.enabled === false);
+	if (models.length === 0) throw new Error("policy: every model is disabled; there is nothing to route to");
+	for (const m of models) {
+		if (!tiers.includes(m.tier)) {
+			throw new Error(`policy: model "${m.name}" has tier "${m.tier}" which is not in tiers`);
+		}
+	}
+	// Every declared tier must have at least one enabled model, or modelForTier
+	// would throw mid-run on a step-up.
+	for (const t of tiers) {
+		if (!models.some((m) => m.tier === t)) throw new Error(`policy: tier "${t}" has no enabled model`);
+	}
 
 	// A policy with no floors is legitimate, so an absent or empty `floors:`
 	// section means "no floors" rather than being an error. But every floor
@@ -171,6 +191,7 @@ export function loadPolicyFromString(src: string): Policy {
 
 	policy.tiers = tiers;
 	policy.models = models;
+	policy.disabled_models = disabledModels;
 	policy.floors = floors;
 	return policy;
 }

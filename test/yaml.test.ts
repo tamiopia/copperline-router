@@ -79,9 +79,9 @@ test("rejects duplicate keys", () => {
 test("parses the real policy/policy.yaml", () => {
 	const src = readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8");
 	const p = parseYaml(src) as any;
-	assert.equal(p.policy_version, "0.2.0");
-	assert.deepEqual(p.tiers, ["cheap", "mid", "strong"]);
-	assert.equal(p.models.length, 3);
+	assert.equal(p.policy_version, "0.3.0");
+	assert.deepEqual(p.tiers, ["cheap", "strong"]);
+	assert.equal(p.models.length, 3, "raw YAML keeps the disabled model as a record");
 	assert.equal(p.models[2].id, "nvidia/nemotron-3-ultra-550b-a55b:free");
 	assert.equal(p.models[2].input_usd_per_mtok, 0.25);
 	assert.equal(p.providers.openrouter.cache_ttl_s, 300);

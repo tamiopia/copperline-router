@@ -10,13 +10,15 @@
 # rather than guessing, so keep this file to plain nested maps, lists of maps,
 # and simple scalars.
 
-policy_version: "0.2.0"
+policy_version: "0.3.0"
 
 # Tiers, ordered cheapest -> strongest. A "floor" names a minimum tier, and a
 # step-up/step-down moves by whole tiers along this list.
+# The mid tier is absent because its only model is disabled (see `mid` below).
+# A disabled model is kept as a record, not a routing target, so `mid` must not
+# appear here or a step-up could aim at a tier with nothing in it.
 tiers:
   - cheap
-  - mid
   - strong
 
 # Per-provider cache behaviour. TTLs live here, not in code (CLAUDE.md tech
@@ -60,7 +62,15 @@ models:
     # a 74% hit rate over six calls (observations/E7).
     cache_observed: true
 
+  # DISABLED 2026-12-08. Measured 429 on 8 of ~10 attempts across the E1, G15
+  # and e2e runs, with limit_source upstream_provider_shared_pool. A step-up
+  # that lands on an unavailable model is worse than no step-up: it spends
+  # switch budget, stalls the task, and in one run triggered a spurious
+  # step-down while every call was failing. Kept here with its measurements so
+  # re-enabling is a one-line change if the pool recovers.
   - name: mid
+    enabled: false
+    disabled_reason: "429 on 8 of ~10 attempts (upstream_provider_shared_pool); see observations/E6, G15"
     tier: mid
     provider: openrouter
     id: "particle-ai/particle-1:free"
@@ -230,7 +240,14 @@ engines:
       - comment
       - docstring
       - formatting
-    default_tier: mid
+    # Was `mid`; that tier no longer exists after particle was disabled.
+    # `cheap` rather than `strong` because step-up exists to recover from a
+    # model that is struggling, whereas defaulting to strong would mean the
+    # router never saves anything on a task whose text gives no signal --
+    # which is most of them. Floors still protect payments/ and auth/, and the
+    # signals still escalate on real failures.
+    # OWNER: this is the one judgement call forced by disabling mid.
+    default_tier: cheap
   hosted:
     # Phase 6. The interface exists now; no model is configured yet.
     enabled: false

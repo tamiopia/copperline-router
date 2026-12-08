@@ -83,9 +83,20 @@ and must write the prefix again. Per call:
 
 ```
 stay   = prefix x in_price(from) x (warm ? read_mult : write_mult) + out x out_price(from)
-switch = prefix x in_price(to)   x write_mult (first call), read_mult after + out x out_price(to)
+switch = prefix x in_price(to)   x (target_warm ? read_mult : write_mult) first call,
+         read_mult after                                            + out x out_price(to)
 break-even = 1 + ceil(up_front_extra / saving_per_call)
 ```
+
+**Warmth is per model, not per session.** E2 measured that a cached prefix is
+held per model and survives being switched away from: liquid read 1536 of 1597
+tokens after an intervening nvidia call, while nvidia read 0 on the same
+prefix. So the router tracks `last_call_at` for each pool member, and a switch
+to a model still inside its own TTL is priced as a **read**. Pricing every
+switch as a write made the break-even test refuse exactly the cheap return it
+should have taken (this was G20). A first visit still pays the write, and
+compaction or a new sub-task makes every model cold because the prefix itself
+has changed.
 
 A switch is blocked when the cache is warm and expected remaining calls are
 below break-even; it is preferred when the cache is already cold, because the
@@ -154,6 +165,8 @@ rather than silently running a different engine than the policy names.
 
 - Prefix tokens are estimated at ~4 chars/token from the serialized payload,
   not counted by a tokeniser (G14).
+- Per-model warmth assumes the TTL is refreshed on use, which matches the
+  published behaviour but is untested here (G20's remaining note).
 - `expected_total_calls_per_task` is a flat prior in YAML, not learned (G13).
 - Signal extraction matches Pi's tool names and output text heuristically;
   a renamed tool would silently stop producing signals (G15).

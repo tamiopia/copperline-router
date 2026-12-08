@@ -158,6 +158,27 @@ export default function (pi: any) {
 
 	pi.on("after_provider_response", async (event: any, ctx: any) => {
 		const status = event?.status;
+
+		// Count EVERY provider response, success or failure, including retried
+		// attempts (Pi fires this hook for each). This is the only honest
+		// request counter available to us: OpenRouter's GET /api/v1/key reports
+		// credit spend, not request count, and reads 0 on a free pool
+		// (KNOWN_GAPS G22). `scripts/count_requests.py` totals these records.
+		//
+		// Deliberately carries provider_error: null so it can never be mistaken
+		// for a routing decision or disturb a switch count.
+		trace.write({
+			call_index: router.stats().callIndex,
+			level: "provider_response",
+			engine: null,
+			engine_input: {
+				status: status ?? null,
+				retry_after: event?.headers?.["retry-after"] ?? null,
+				billable_attempt: typeof status === "number",
+			},
+			decision: null,
+		});
+
 		if (typeof status !== "number" || status < 400) return;
 		const retryAfterRaw = event?.headers?.["retry-after"];
 		const { shouldFallback } = router.recordProviderError({

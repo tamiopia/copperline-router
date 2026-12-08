@@ -25,8 +25,8 @@ test("engine is deterministic and needs no network", () => {
 test("default tier when nothing is known", () => {
 	const e = new RulesEngine(realPolicy());
 	const out = e.suggest(features({ taskText: "do the thing" }));
-	assert.equal(out.model, "mid");
-	assert.match(out.reason, /default tier mid/);
+	assert.equal(out.model, "cheap", "default_tier is cheap now that mid is disabled");
+	assert.match(out.reason, /default tier cheap/);
 });
 
 test("cheap keywords suggest the cheap tier", () => {
@@ -77,7 +77,7 @@ test("firing signals raise the suggestion one tier above current", () => {
 	const e = new RulesEngine(p);
 	const sig = { ...emptySignals, hysteresisMet: ["failed_commands_in_a_row"] };
 	const out = e.suggest(features({ taskText: "fix formatting", currentModel: "cheap", signals: sig }));
-	assert.equal(out.model, "mid");
+	assert.equal(out.model, "strong");
 	assert.match(out.reason, /signals firing: failed_commands_in_a_row/);
 });
 

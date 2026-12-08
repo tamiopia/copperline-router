@@ -51,6 +51,9 @@ export interface TraceEstimate {
 	cold_cache_reason?: string | null;
 	prices_are_stand_in?: boolean;
 	cache_observed?: boolean;
+	/** The target's own cache state, which decides read vs write on a switch (G20). */
+	target_cache_warm?: boolean;
+	target_last_used_s?: number | null;
 }
 
 export interface TraceReportedUsage {

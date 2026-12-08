@@ -11,7 +11,7 @@ function realPolicy(): Policy {
 	return loadPolicyFromString(readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8"));
 }
 
-function build(startModel: string | null = "mid", startMs = 1_000_000) {
+function build(startModel: string | null = "cheap", startMs = 1_000_000) {
 	const policy = realPolicy();
 	let ms = startMs;
 	const trace = new TraceWriter({ file: null, policyVersion: policy.policy_version, stdoutMarker: null, now: () => new Date(ms).toISOString() });
@@ -117,7 +117,7 @@ test("signals drive a step-up through the full path", () => {
 	router.signalsView.recordCommand(false);
 	router.noteCallStarted(1000);
 	const out = router.decideForNextCall()!;
-	assert.equal(out.decision.to_model, "mid");
+	assert.equal(out.decision.to_model, "strong");
 	assert.match(out.decision.rule_fired, /step_up/);
 });
 
@@ -127,14 +127,14 @@ test("step-up evidence is consumed, so it cannot ratchet twice", () => {
 	router.signalsView.recordCommand(false);
 	router.signalsView.recordCommand(false);
 	router.noteCallStarted(1000);
-	assert.equal(router.decideForNextCall()!.decision.to_model, "mid");
+	assert.equal(router.decideForNextCall()!.decision.to_model, "strong");
 
 	// Without new failures, the next decision must not step up again.
 	router.noteCallStarted(1000);
 	router.noteCallStarted(1000);
 	advance(1);
 	const second = router.decideForNextCall()!;
-	assert.equal(second.decision.to_model, "mid");
+	assert.equal(second.decision.to_model, "strong");
 	assert.equal(second.decision.switched, false);
 });
 
@@ -165,7 +165,7 @@ test("without a seeded model the first decision does not claim a switch it did n
 });
 
 test("`/route off` pins a model and stops deciding", () => {
-	const { router, trace } = build("mid");
+	const { router, trace } = build("cheap");
 	router.pin("strong");
 	assert.equal(router.isPinned, true);
 	router.noteCallStarted(1000);
@@ -192,10 +192,10 @@ test("provider errors retry up to the policy limit, then fall back without spend
 
 	const before = router.stats().switches;
 	const fb = router.providerFallback()!;
-	assert.equal(fb.name, "mid", "never downgrades");
+	assert.equal(fb.name, "strong", "never downgrades");
 	router.applyProviderFallback(fb);
 	assert.equal(router.stats().switches, before, "a provider outage must not consume the switch budget");
-	assert.equal(router.currentModel, "mid");
+	assert.equal(router.currentModel, "strong");
 });
 
 test("a provider error gets its own record carrying no decision", () => {

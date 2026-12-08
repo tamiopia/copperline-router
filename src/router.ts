@@ -53,6 +53,14 @@ export class Router {
 	private lastCallStartedMs: number | null = null;
 	private compactionSinceLastCall = false;
 	private lastPrefixTokens = 0;
+	/**
+	 * When each model last served a call, by policy model name.
+	 *
+	 * The cache is per model and survives a switch away (E2), so pricing a
+	 * return needs this rather than one session-wide "seconds since last call".
+	 * G20.
+	 */
+	private lastCallAtByModel = new Map<string, number>();
 	private usage: CallUsage[] = [];
 
 	/** Set by `/route off`. While pinned, no decision is applied. */
@@ -119,6 +127,9 @@ export class Router {
 		this.callsSinceLastSwitch = this.callsSinceLastSwitch === Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : this.callsSinceLastSwitch + 1;
 		// TTL is measured from request start (policy), so stamp it here.
 		this.lastCallStartedMs = this.nowMs();
+		// Stamp the model that is serving THIS call, so a later return to it
+		// can be priced as a read.
+		if (this.currentModelName) this.lastCallAtByModel.set(this.currentModelName, this.lastCallStartedMs);
 		this.lastPrefixTokens = prefixTokens;
 		this.compactionSinceLastCall = false;
 	}
@@ -185,6 +196,13 @@ export class Router {
 		return (this.nowMs() - this.lastCallStartedMs) / 1000;
 	}
 
+	/** Seconds since `modelName` last served a call, or null if it never has. */
+	private secondsSinceModelLastUsed(modelName: string): number | null {
+		const at = this.lastCallAtByModel.get(modelName);
+		if (at === undefined) return null;
+		return (this.nowMs() - at) / 1000;
+	}
+
 	/** Price the move from the current model to a candidate. */
 	priceAgainst(candidate: PolicyModel): CostEstimate {
 		const from = this.currentModelName ? modelByName(this.policy, this.currentModelName) : candidate;
@@ -196,6 +214,7 @@ export class Router {
 			expectedRemainingCalls: this.expectedRemainingCalls(),
 			expectedOutputTokensPerCall: this.policy.switching.expected_output_tokens_per_call ?? 0,
 			compactionSinceLastCall: this.compactionSinceLastCall,
+			targetLastUsedSecondsAgo: this.secondsSinceModelLastUsed(candidate.name),
 		});
 	}
 
@@ -234,6 +253,7 @@ export class Router {
 			expectedOutputTokensPerCall: this.policy.switching.expected_output_tokens_per_call ?? 0,
 			compactionSinceLastCall: this.compactionSinceLastCall,
 			newSubtask: opts.newSubtask,
+			targetLastUsedSecondsAgo: this.secondsSinceModelLastUsed(candidate.name),
 		});
 
 		const decision = applyPolicy(this.policy, suggestion, this.currentModelName, this.touchedPaths, signals, {
@@ -283,6 +303,8 @@ export class Router {
 				break_even_calls: est.never_breaks_even ? null : est.break_even_calls,
 				never_breaks_even: est.never_breaks_even,
 				cold_cache_reason: est.cold_cache_reason,
+				target_cache_warm: est.target_cache_warm,
+				target_last_used_s: est.target_last_used_s,
 				prices_are_stand_in: est.prices_are_stand_in,
 				cache_observed: est.cache_observed,
 			},

@@ -136,3 +136,53 @@ test("unknown provider fails loudly instead of pricing at zero", () => {
 	const broken = { ...strong, provider: "nowhere" };
 	assert.throws(() => estimate(P, inputs({ fromModel: broken })), /no provider policy/);
 });
+
+// --- G20: the cache is per model and survives a switch away (E2) ---
+
+test("first visit to a model pays a cache write", () => {
+	const e = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: null }));
+	assert.equal(e.target_cache_warm, false);
+	assert.equal(e.target_last_used_s, null);
+	// 100000 * 0.08/1e6 * 1.25 (write) + 500 * 0.20/1e6
+	assert.ok(Math.abs(e.switch_cost - (0.01 + 0.0001)) < 1e-12, `switch_cost ${e.switch_cost}`);
+});
+
+test("warm return to a model inside its TTL pays a cache READ, not a write", () => {
+	const e = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: 60 }));
+	assert.equal(e.target_cache_warm, true);
+	assert.equal(e.target_last_used_s, 60);
+	// 100000 * 0.08/1e6 * 0.1 (read) + 500 * 0.20/1e6
+	assert.ok(Math.abs(e.switch_cost - (0.0008 + 0.0001)) < 1e-12, `switch_cost ${e.switch_cost}`);
+
+	const cold = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: null }));
+	assert.ok(e.switch_cost < cold.switch_cost, "a return must be cheaper than a first visit");
+});
+
+test("expired return, past the target's TTL, pays a write again", () => {
+	const e = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: 400 }));
+	assert.equal(e.target_cache_warm, false, "400s is past the 300s TTL");
+	const firstVisit = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: null }));
+	assert.equal(e.switch_cost, firstVisit.switch_cost, "an expired entry costs the same as never having one");
+});
+
+test("the TTL boundary comes from policy, not from code", () => {
+	const ttl = P.providers.openrouter.cache_ttl_s;
+	assert.equal(estimate(P, inputs({ targetLastUsedSecondsAgo: ttl })).target_cache_warm, true, "exactly at the TTL is still warm");
+	assert.equal(estimate(P, inputs({ targetLastUsedSecondsAgo: ttl + 1 })).target_cache_warm, false);
+});
+
+// This is the behaviour G20 was actually about: the old pricing refused the
+// switch because it charged a write for a model we had just been using.
+test("a warm return can reach break-even where a first visit cannot", () => {
+	const ret = estimate(P, inputs({ prefixTokens: 200_000, expectedRemainingCalls: 5, targetLastUsedSecondsAgo: 30 }));
+	const fresh = estimate(P, inputs({ prefixTokens: 200_000, expectedRemainingCalls: 5, targetLastUsedSecondsAgo: null }));
+	assert.ok(ret.break_even_calls <= fresh.break_even_calls, "returning must never look worse than a first visit");
+	assert.ok(ret.switch_cost < fresh.switch_cost);
+});
+
+test("compaction and a new sub-task make even a recent model cold", () => {
+	const compact = estimate(P, inputs({ prefixTokens: 100_000, targetLastUsedSecondsAgo: 10, compactionSinceLastCall: true }));
+	assert.equal(compact.target_cache_warm, false, "compaction rewrites the prefix, so no model holds it");
+	const sub = estimate(P, inputs({ prefixTokens: 100_000, targetLastUsedSecondsAgo: 10, newSubtask: true }));
+	assert.equal(sub.target_cache_warm, false, "a sub-task is a fresh context");
+});

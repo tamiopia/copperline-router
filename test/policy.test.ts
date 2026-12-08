@@ -27,6 +27,11 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		'    id: "a/b"',
 		"    input_usd_per_mtok: 1",
 		"    output_usd_per_mtok: 1",
+		"  - name: y",
+		"    tier: strong",
+		'    id: "a/c"',
+		"    input_usd_per_mtok: 9",
+		"    output_usd_per_mtok: 9",
 		...floorLines,
 		"floors_enforcement:",
 		"  mandatory_bypasses_switch_gating: true",
@@ -63,9 +68,12 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.2.0");
-	assert.deepEqual(p.tiers, ["cheap", "mid", "strong"]);
-	assert.equal(p.models.length, 3);
+	assert.equal(p.policy_version, "0.3.0");
+	assert.deepEqual(p.tiers, ["cheap", "strong"], "mid is gone: its only model is disabled");
+	assert.equal(p.models.length, 2, "disabled models are not routing targets");
+	assert.equal(p.disabled_models.length, 1);
+	assert.equal(p.disabled_models[0].name, "mid");
+	assert.match(p.disabled_models[0].disabled_reason ?? "", /429/);
 	assert.equal(p.effort.mode, "never_change");
 });
 
@@ -153,18 +161,16 @@ test("a floor-driven upgrade is mandatory and ignores the switch budget", () => 
 test("step-up fires on an immediate signal, one tier", () => {
 	const p = realPolicy();
 	const d = applyPolicy(p, eng("cheap"), "cheap", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, openSwitch);
-	assert.equal(d.to_model, "mid");
+	assert.equal(d.to_model, "strong", "one tier up from cheap is strong on the current two-tier ladder");
 	assert.equal(d.switched, true);
 	assert.match(d.rule_fired, /step_up:invalid_tool_call/);
 });
 
-test("step-up from mid reaches strong and stops at the top", () => {
+test("step-up stops at the top tier", () => {
 	const p = realPolicy();
-	const d1 = applyPolicy(p, eng("cheap"), "mid", [], { immediate: [], hysteresisMet: ["failed_commands_in_a_row"], cleanTurns: 0 }, openSwitch);
-	assert.equal(d1.to_model, "strong");
-	const d2 = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: ["failed_commands_in_a_row"], cleanTurns: 0 }, openSwitch);
-	assert.equal(d2.to_model, "strong");
-	assert.equal(d2.switched, false);
+	const d = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: ["failed_commands_in_a_row"], cleanTurns: 0 }, openSwitch);
+	assert.equal(d.to_model, "strong");
+	assert.equal(d.switched, false, "already at the top, so nothing to do");
 });
 
 test("step-down needs the full clean-turn count and moves one tier", () => {
@@ -174,7 +180,7 @@ test("step-down needs the full clean-turn count and moves one tier", () => {
 	assert.equal(twoClean.switched, false);
 
 	const threeClean = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 3 }, openSwitch);
-	assert.equal(threeClean.to_model, "mid", "one tier at a time, not straight to cheap");
+	assert.equal(threeClean.to_model, "cheap", "one tier down from strong is cheap on a two-tier ladder");
 	assert.equal(threeClean.switched, true);
 	assert.match(threeClean.rule_fired, /step_down:clean_turns=3/);
 });
@@ -182,7 +188,7 @@ test("step-down needs the full clean-turn count and moves one tier", () => {
 test("step-up wins over step-down when both could apply", () => {
 	const p = realPolicy();
 	const d = applyPolicy(p, eng("cheap"), "cheap", [], { immediate: ["broken_output_format"], hysteresisMet: [], cleanTurns: 10 }, openSwitch);
-	assert.equal(d.to_model, "mid");
+	assert.equal(d.to_model, "strong");
 });
 
 test("with no signals the engine may escalate but not cheapen", () => {
@@ -254,14 +260,13 @@ test("a cold cache reason is recorded on the decision", () => {
 test("effort is never set by the policy", () => {
 	const p = realPolicy();
 	for (const signals of [noSignals, { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }]) {
-		const d = applyPolicy(p, eng("mid"), "cheap", [], signals as StepSignals, openSwitch);
+		const d = applyPolicy(p, eng("strong"), "cheap", [], signals as StepSignals, openSwitch);
 		assert.equal(d.effort, null);
 	}
 });
 
 test("provider-error fallback never downgrades", () => {
 	const p = realPolicy();
-	assert.equal(fallbackModel(p, "cheap")!.name, "mid");
-	assert.equal(fallbackModel(p, "mid")!.name, "strong");
-	assert.equal(fallbackModel(p, "strong"), null, "nothing at or above strong remains");
+	assert.equal(fallbackModel(p, "cheap")!.name, "strong");
+	assert.equal(fallbackModel(p, "strong"), null, "nothing at or above strong remains -- see KNOWN_GAPS G23");
 });
