@@ -7,8 +7,15 @@ the warm prompt cache** before it happens. Every decision is one JSONL line,
 explained by `/route`, summarised in an end-of-task receipt, and routing turns
 off with one command.
 
-Status: **Phase 0 complete** (environment verified, model pool locked).
-Not yet a working plugin — the routing code lands in Phase 5.
+Status: **Phases 0-5 built** (Phase 2 blocked, see below). The plugin runs
+locally under Pi with routing on: it decides between calls, prices every
+switch, traces each decision, and explains itself via `/route`.
+106 unit tests pass. Loading it inside Harbor is still unproven (KNOWN_GAPS
+G9/G10).
+
+    docker/run.sh sh -c 'node --experimental-strip-types --test test/*.test.ts'
+    docker/run.sh pi -e /repo/src/index.ts --provider openrouter --model "liquid/lfm-3-1.7b:free" -p "..."
+
 
 Model pool (all free tier, three vendors; see `observations/models.md`):
 

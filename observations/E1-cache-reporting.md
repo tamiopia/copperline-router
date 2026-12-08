@@ -103,3 +103,26 @@ No usage data obtained. This is further E6 evidence, not an E1 result.
 - Absence of a reported cache is not proof the upstream did no caching; it is
   proof we **cannot observe** it. For our purposes those are the same thing,
   since the router can only price what it can read.
+
+---
+
+## Addendum (2026-12-08, after E7) — this conclusion was too broad
+
+E1 concluded that the free models do not cache. That generalised from **one**
+model: nvidia was the only endpoint measured here, because particle-1 was lost
+to 429s and liquid was never tested (E1's budget was capped at 4 requests, and
+the "Limits" section above says so).
+
+The first end-to-end routing run (`E7-e2e-routing.md`) measured liquid by
+accident — a wiring bug kept every call on it — and liquid **does** report
+cache reads through Pi: 1280 tokens, then 1536, a 74% hit rate across six
+calls. Run 2, which spent 3 of 4 calls on nvidia, reported `cache_read: 0`
+throughout, matching E1.
+
+Corrected conclusion: **caching on this pool is model-specific.**
+`liquid/lfm-3-1.7b:free` caches and reports it; `nvidia/nemotron-3-ultra-550b-a55b:free`
+does not. Everything E1 says about nvidia stands; the sentence "the free tier
+cannot measure cache economics" does not — it can, on liquid.
+
+Follow-on: E2 (does a switch lose the cache) and E3 (does it expire) are
+runnable after all, against liquid rather than nvidia. See G5, G17.

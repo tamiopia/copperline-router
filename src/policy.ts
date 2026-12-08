@@ -1,0 +1,407 @@
+/**
+ * Policy: loads policy/policy.yaml, validates it, and decides.
+ *
+ * The engine SUGGESTS; this file DECIDES. Floors are applied after the engine
+ * has spoken, so no engine output and no task text can pull a model below a
+ * floor (CLAUDE.md #7).
+ *
+ * `applyPolicy` is a pure function. Cache warmth and break-even come in as
+ * inputs computed by cost.ts, so the decision logic can be unit-tested without
+ * a provider, a clock or a session.
+ */
+
+import { parseYaml, type YamlValue } from "./yaml.ts";
+
+export interface PolicyModel {
+	name: string;
+	tier: string;
+	provider: string;
+	id: string;
+	supports_effort: boolean;
+	context_tokens: number;
+	max_output_tokens: number;
+	price_basis: string;
+	price_stand_in_for: string | null;
+	input_usd_per_mtok: number;
+	output_usd_per_mtok: number;
+}
+
+export interface ProviderPolicy {
+	cache_ttl_s: number;
+	cache_ttl_measured_from: string;
+	cache_read_multiplier: number;
+	cache_write_multiplier: number;
+	cache_observed: boolean;
+}
+
+export interface FloorRule {
+	path_glob: string;
+	min_tier: string;
+	reason: string;
+}
+
+export interface Policy {
+	policy_version: string;
+	tiers: string[];
+	providers: Record<string, ProviderPolicy>;
+	models: PolicyModel[];
+	decision_point: {
+		apply_between_calls: boolean;
+		takes_effect_on_call: string;
+		decide_inside_before_provider_request: boolean;
+	};
+	floors: FloorRule[];
+	step_up: {
+		immediate: string[];
+		hysteresis: {
+			failed_commands_in_a_row: number;
+			failing_test_runs_in_a_row: number;
+			same_file_edits: number;
+			turns_without_progress: number;
+		};
+		max_tiers_per_step: number;
+	};
+	step_down: {
+		clean_turns_required: number;
+		max_tiers_per_step: number;
+		never_below_floor: boolean;
+	};
+	switching: {
+		max_switches_per_task: number;
+		min_calls_between_switches: number;
+		block_when_warm_and_below_breakeven: boolean;
+		prefer_switch_when_cache_cold: boolean;
+		cold_cache_triggers: string[];
+		log_blocked_switches: boolean;
+		/** Prior for the break-even test; see the note in policy.yaml. */
+		expected_total_calls_per_task: number;
+		expected_output_tokens_per_call: number;
+	};
+	effort: { mode: string };
+	context_integrity: {
+		edit_request_prefix: boolean;
+		edit_system_prompt: boolean;
+		edit_tool_list: boolean;
+		edit_earlier_messages: boolean;
+		subtask_fresh_context_allowed: boolean;
+	};
+	provider_errors: {
+		max_retries: number;
+		honour_retry_after: boolean;
+		fallback_min_tier: string;
+		counts_as_switch: boolean;
+		trace_fields: string[];
+	};
+	engines: {
+		active: string;
+		available: string[];
+		rules: { strong_keywords: string[]; cheap_keywords: string[]; default_tier: string };
+		hosted: { enabled: boolean; model: string | null; provider: string };
+	};
+}
+
+function must<T>(value: T | undefined | null, what: string): T {
+	if (value === undefined || value === null) throw new Error(`policy: missing ${what}`);
+	return value;
+}
+
+function asRecord(v: YamlValue, what: string): Record<string, YamlValue> {
+	if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error(`policy: ${what} must be a mapping`);
+	return v as Record<string, YamlValue>;
+}
+
+function asArray(v: YamlValue, what: string): YamlValue[] {
+	if (!Array.isArray(v)) throw new Error(`policy: ${what} must be a list`);
+	return v;
+}
+
+export function loadPolicyFromString(src: string): Policy {
+	const root = asRecord(parseYaml(src), "document");
+	const policy = root as unknown as Policy;
+
+	const tiers = asArray(must(root.tiers as YamlValue, "tiers"), "tiers").map(String);
+	if (tiers.length === 0) throw new Error("policy: tiers must not be empty");
+
+	const models = asArray(must(root.models as YamlValue, "models"), "models").map((m) => {
+		const r = asRecord(m, "models[]");
+		const model = r as unknown as PolicyModel;
+		if (!tiers.includes(String(must(r.tier, "models[].tier")))) {
+			throw new Error(`policy: model "${String(r.name)}" has tier "${String(r.tier)}" which is not in tiers`);
+		}
+		must(r.id, `models[${String(r.name)}].id`);
+		must(r.input_usd_per_mtok, `models[${String(r.name)}].input_usd_per_mtok`);
+		must(r.output_usd_per_mtok, `models[${String(r.name)}].output_usd_per_mtok`);
+		return model;
+	});
+
+	// A policy with no floors is legitimate, so an absent or empty `floors:`
+	// section means "no floors" rather than being an error. But every floor
+	// that IS declared must name a tier that exists: a floor pointing at an
+	// unknown tier would silently never apply, which is the worst possible
+	// failure for a safety rule.
+	const floorsRaw = root.floors as YamlValue;
+	const floors: FloorRule[] = (floorsRaw === null || floorsRaw === undefined ? [] : asArray(floorsRaw, "floors")).map((f) => {
+		const r = asRecord(f, "floors[]");
+		const minTier = String(must(r.min_tier, "floors[].min_tier"));
+		if (!tiers.includes(minTier)) throw new Error(`policy: floor min_tier "${minTier}" is not a known tier`);
+		must(r.path_glob, "floors[].path_glob");
+		return r as unknown as FloorRule;
+	});
+
+	must(root.policy_version, "policy_version");
+	must(root.step_up as YamlValue, "step_up");
+	must(root.step_down as YamlValue, "step_down");
+	must(root.switching as YamlValue, "switching");
+	must(root.effort as YamlValue, "effort");
+	must(root.provider_errors as YamlValue, "provider_errors");
+	must(root.engines as YamlValue, "engines");
+
+	const engines = asRecord(root.engines as YamlValue, "engines");
+	const active = String(must(engines.active, "engines.active"));
+	const available = asArray(must(engines.available as YamlValue, "engines.available"), "engines.available").map(String);
+	if (!available.includes(active)) throw new Error(`policy: engines.active "${active}" is not in engines.available`);
+
+	policy.tiers = tiers;
+	policy.models = models;
+	policy.floors = floors;
+	return policy;
+}
+
+export function tierIndex(policy: Policy, tier: string): number {
+	const i = policy.tiers.indexOf(tier);
+	if (i < 0) throw new Error(`policy: unknown tier "${tier}"`);
+	return i;
+}
+
+export function modelByName(policy: Policy, name: string): PolicyModel {
+	const m = policy.models.find((x) => x.name === name);
+	if (!m) throw new Error(`policy: unknown model "${name}"`);
+	return m;
+}
+
+export function modelById(policy: Policy, id: string): PolicyModel | undefined {
+	return policy.models.find((x) => x.id === id);
+}
+
+/** Lowest-index model at a tier. */
+export function modelForTier(policy: Policy, tier: string): PolicyModel {
+	const m = policy.models.find((x) => x.tier === tier);
+	if (!m) throw new Error(`policy: no model for tier "${tier}"`);
+	return m;
+}
+
+/** Minimal glob: `**` spans separators, `*` does not, `?` is one character. */
+export function globToRegExp(glob: string): RegExp {
+	let out = "";
+	for (let i = 0; i < glob.length; i++) {
+		const c = glob[i];
+		if (c === "*") {
+			if (glob[i + 1] === "*") {
+				out += ".*";
+				i++;
+				if (glob[i + 1] === "/") i++; // `a/**/b` should also match `a/b`
+			} else out += "[^/]*";
+		} else if (c === "?") out += "[^/]";
+		else out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+	}
+	return new RegExp(`^${out}$`);
+}
+
+/** The highest floor tier triggered by the paths touched so far. */
+export function floorTierFor(policy: Policy, touchedPaths: string[]): { tier: string | null; rule: FloorRule | null } {
+	let best: { tier: string; rule: FloorRule } | null = null;
+	for (const rule of policy.floors) {
+		const re = globToRegExp(rule.path_glob);
+		if (!touchedPaths.some((p) => re.test(p.replace(/\\/g, "/")))) continue;
+		if (best === null || tierIndex(policy, rule.min_tier) > tierIndex(policy, best.tier)) {
+			best = { tier: rule.min_tier, rule };
+		}
+	}
+	return best ? { tier: best.tier, rule: best.rule } : { tier: null, rule: null };
+}
+
+export interface EngineSuggestion {
+	model: string;
+	effort: string | null;
+	confidence: number;
+	reason: string;
+}
+
+export interface StepSignals {
+	/** Names of immediate step-up conditions seen since the last decision. */
+	immediate: string[];
+	/** Names of hysteresis thresholds currently met. */
+	hysteresisMet: string[];
+	/** Consecutive clean turns. */
+	cleanTurns: number;
+}
+
+export interface SwitchContext {
+	cacheWarm: boolean;
+	expectedRemainingCalls: number;
+	breakEvenCalls: number;
+	switchesSoFar: number;
+	callsSinceLastSwitch: number;
+	coldCacheReason: string | null;
+}
+
+export interface Decision {
+	from_model: string | null;
+	to_model: string;
+	effort: string | null;
+	switched: boolean;
+	/** Set when a switch was wanted but refused, naming the blocking rule. */
+	blocked_by: string | null;
+	/** The model we would have moved to had nothing blocked it. */
+	wanted_model: string | null;
+	rule_fired: string;
+	mandatory: boolean;
+}
+
+/**
+ * Decide the model for the NEXT call.
+ *
+ * Order, and why:
+ *  1. engine suggestion is the baseline
+ *  2. signals may raise (step up) or, when clean, lower by one tier
+ *  3. floors raise the result — applied last so nothing can undercut them
+ *  4. switch gating may refuse a non-mandatory switch
+ *
+ * A floor-driven upgrade is MANDATORY and bypasses gating. If a switch budget
+ * could keep us below a floor, the floor would not be a floor.
+ */
+export function applyPolicy(
+	policy: Policy,
+	engine: EngineSuggestion,
+	currentModelName: string | null,
+	touchedPaths: string[],
+	signals: StepSignals,
+	sw: SwitchContext,
+): Decision {
+	const engineModel = modelByName(policy, engine.model);
+	const current = currentModelName ? modelByName(policy, currentModelName) : null;
+	const currentIdx = current ? tierIndex(policy, current.tier) : -1;
+	const top = policy.tiers.length - 1;
+
+	let targetIdx = tierIndex(policy, engineModel.tier);
+	let rule = `engine:${engine.model}`;
+
+	const stepUpReasons = [...signals.immediate, ...signals.hysteresisMet];
+	const wantStepUp = stepUpReasons.length > 0;
+	const wantStepDown = !wantStepUp && current !== null && signals.cleanTurns >= policy.step_down.clean_turns_required;
+
+	if (current !== null) {
+		if (wantStepUp) {
+			const stepped = Math.min(top, currentIdx + policy.step_up.max_tiers_per_step);
+			if (stepped > targetIdx) targetIdx = stepped;
+			rule = `step_up:${stepUpReasons.join("+")}`;
+		} else if (wantStepDown) {
+			// One tier at a time, and never past what the engine asked for.
+			const stepped = Math.max(0, currentIdx - policy.step_down.max_tiers_per_step);
+			targetIdx = Math.max(targetIdx, stepped);
+			if (targetIdx < currentIdx) rule = `step_down:clean_turns=${signals.cleanTurns}`;
+			else rule = `hold:${current.name}`;
+		} else {
+			// No signal either way: let the engine escalate but never cheapen
+			// without earned clean turns. Prevents engine jitter from thrashing.
+			targetIdx = Math.max(targetIdx, currentIdx);
+			if (targetIdx === currentIdx) rule = `hold:${current.name}`;
+		}
+	}
+
+	// Floors LAST (CLAUDE.md #7).
+	const floor = floorTierFor(policy, touchedPaths);
+	let mandatory = false;
+	if (floor.tier !== null) {
+		const floorIdx = tierIndex(policy, floor.tier);
+		if (floorIdx > targetIdx) {
+			targetIdx = floorIdx;
+			rule = `floor:${floor.rule?.path_glob}>=${floor.tier}`;
+		}
+		// "Mandatory" means a floor is BINDING at the chosen tier, so the
+		// decision must not be weakened or blocked by a switch gate. It is
+		// judged against the tier we landed on, not against whether the engine
+		// happened to agree: if the engine also said "strong", the move is
+		// still floor-mandated, and letting a switch budget block it would
+		// leave the session running below a floor — making the floor advisory.
+		if (floorIdx >= targetIdx) {
+			mandatory = true;
+			if (!rule.startsWith("floor:")) rule = `${rule} floor:${floor.rule?.path_glob}>=${floor.tier}`;
+		}
+	}
+
+	const target = modelForTier(policy, policy.tiers[targetIdx]);
+	const from = current ? current.name : null;
+
+	if (current === null) {
+		return { from_model: null, to_model: target.name, effort: null, switched: false, blocked_by: null, wanted_model: null, rule_fired: rule, mandatory };
+	}
+	if (target.name === current.name) {
+		return { from_model: from, to_model: current.name, effort: null, switched: false, blocked_by: null, wanted_model: null, rule_fired: rule, mandatory: false };
+	}
+
+	// Gating. Mandatory (floor) switches skip it by design.
+	if (!mandatory) {
+		if (sw.switchesSoFar >= policy.switching.max_switches_per_task) {
+			return blocked(from, current.name, target.name, `switch_budget_exhausted:${sw.switchesSoFar}/${policy.switching.max_switches_per_task}`, rule);
+		}
+		if (sw.callsSinceLastSwitch < policy.switching.min_calls_between_switches) {
+			return blocked(from, current.name, target.name, `min_calls_between_switches:${sw.callsSinceLastSwitch}<${policy.switching.min_calls_between_switches}`, rule);
+		}
+		// The break-even test applies ONLY to a downgrade, i.e. a switch whose
+		// justification is saving money. An upgrade is justified by a signal or
+		// a floor; asking it to pay for itself against a warm cache would block
+		// every step-up, since moving to a dearer model never breaks even on
+		// cost. Cost is still priced and traced for upgrades — it is just not a
+		// veto.
+		const isDowngrade = tierIndex(policy, target.tier) < currentIdx;
+		if (isDowngrade && policy.switching.block_when_warm_and_below_breakeven && sw.cacheWarm && sw.expectedRemainingCalls < sw.breakEvenCalls) {
+			return blocked(
+				from,
+				current.name,
+				target.name,
+				`warm_cache_below_breakeven:remaining=${sw.expectedRemainingCalls}<breakeven=${sw.breakEvenCalls}`,
+				rule,
+			);
+		}
+	}
+
+	const coldNote = sw.coldCacheReason ? ` cold_cache:${sw.coldCacheReason}` : "";
+	return {
+		from_model: from,
+		to_model: target.name,
+		effort: null,
+		switched: true,
+		blocked_by: null,
+		wanted_model: null,
+		rule_fired: `${rule}${coldNote}`,
+		mandatory,
+	};
+}
+
+function blocked(from: string | null, stay: string, wanted: string, by: string, rule: string): Decision {
+	return {
+		from_model: from,
+		to_model: stay,
+		effort: null,
+		switched: false,
+		blocked_by: by,
+		wanted_model: wanted,
+		rule_fired: `${rule} blocked_by:${by}`,
+		mandatory: false,
+	};
+}
+
+/**
+ * Pick a replacement model after a provider keeps failing. Never downgrades:
+ * someone else's outage is not a reason to run a weaker model
+ * (policy.provider_errors.fallback_min_tier = same).
+ */
+export function fallbackModel(policy: Policy, failingModelName: string): PolicyModel | null {
+	const failing = modelByName(policy, failingModelName);
+	const minIdx = tierIndex(policy, failing.tier);
+	const candidates = policy.models
+		.filter((m) => m.name !== failing.name && tierIndex(policy, m.tier) >= minIdx)
+		.sort((a, b) => tierIndex(policy, a.tier) - tierIndex(policy, b.tier));
+	return candidates[0] ?? null;
+}

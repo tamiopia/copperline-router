@@ -1,167 +1,297 @@
 /**
  * Copperline Router — Pi extension entry point.
  *
- * PHASE 2 STUB. This is deliberately observe-only: it records what Pi and the
- * provider report, and makes no routing decision. The engine, policy and cost
- * estimator arrive in Phase 5. Its job right now is to prove the extension
- * loads inside Harbor's Pi container and writes a trace line (E5).
+ * This file only WIRES Pi's hooks to the router core (src/router.ts). The
+ * decision logic lives there so it can be unit-tested without Pi.
  *
- * Context integrity (CLAUDE.md #6): this extension never alters the request.
- * The `before_provider_request` handler returns `undefined`, which Pi defines
- * as leaving the payload unchanged. Nothing here touches the system prompt,
- * the tool list or earlier messages, because any front-of-request change is a
- * cache miss on every call.
+ * Context integrity (CLAUDE.md #6): every handler here is read-only with
+ * respect to the request. `before_provider_request` and `turn_end` return
+ * `undefined`, which Pi defines as "leave it unchanged". Nothing touches the
+ * system prompt, the tool list or earlier messages, because any front-of-
+ * request change is a cache miss on every subsequent call.
  *
- * Trace records follow the schema in CLAUDE.md. Fields that only a real
- * decision can fill (engine output, estimate, rule_fired) are null or zero in
- * this stub rather than invented.
+ * Decision timing (E4): decisions are made BETWEEN calls, from the outcome of
+ * the call that just finished, and applied with `pi.setModel` so they take
+ * effect on the next call. We never decide inside `before_provider_request` —
+ * the payload is already built by then, so the choice would land one call
+ * later than the trace claims.
  *
- * Retrieval: inside a Harbor sandbox the trace file may not be reachable from
- * the host, so every record is ALSO written to stdout behind a fixed marker.
- * Grepping the marker in Harbor's agent log is how E5 recovers the line.
+ * Effort is never changed (policy.effort.mode = never_change).
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { receipt, routeExplanation } from "./commands.ts";
+import { RulesEngine } from "./engines/rules.ts";
+import { loadPolicyFromString, modelByName, type Policy } from "./policy.ts";
+import { Router } from "./router.ts";
+import { TraceWriter } from "./trace.ts";
 
-const TRACE_DIR = process.env.COPPERLINE_TRACE_DIR ?? "traces";
-const TRACE_FILE = process.env.COPPERLINE_TRACE_FILE ?? join(TRACE_DIR, "decisions.jsonl");
-/** Fixed marker so a trace line can be recovered from a log stream. */
-const STDOUT_MARKER = "COPPERLINE_TRACE";
-const POLICY_VERSION = "0.0.0-stub";
+const HERE = dirname(fileURLToPath(import.meta.url));
 
-let callIndex = 0;
-let sessionId: string | null = null;
-let currentModel: string | null = null;
-/** Set by after_provider_response, consumed by the next record written. */
-let pendingProviderError: Record<string, unknown> | null = null;
-let pendingRetryCount = 0;
-
-function modelName(m: any): string | null {
-	if (!m) return null;
-	return `${m.provider ?? "?"}/${m.id ?? "?"}`;
-}
-
-/** One JSON object per line, per CLAUDE.md. */
-function writeTrace(partial: Record<string, unknown>): void {
-	const record = {
-		ts: new Date().toISOString(),
-		task_id: process.env.COPPERLINE_TASK_ID ?? null,
-		session_id: sessionId,
-		call_index: callIndex,
-		level: "call",
-		policy_version: POLICY_VERSION,
-		engine: null,
-		engine_input: {},
-		engine_output: null,
-		rule_fired: null,
-		decision: {
-			from_model: currentModel,
-			to_model: currentModel,
-			effort: null,
-			// A stub makes no decisions, so it never claims a switch.
-			switched: false,
-		},
-		estimate: null,
-		reported_usage: null,
-		provider_error: pendingProviderError,
-		retry_count: pendingRetryCount,
-		task_outcome: null,
-		...partial,
-	};
-
-	const line = JSON.stringify(record);
-
-	// stdout copy first: it is the retrieval path that survives a sandbox whose
-	// filesystem we cannot read afterwards.
-	console.log(`${STDOUT_MARKER} ${line}`);
-
-	try {
-		mkdirSync(dirname(TRACE_FILE), { recursive: true });
-		appendFileSync(TRACE_FILE, line + "\n");
-	} catch (err) {
-		// Never let tracing break a run; the stdout copy is already out.
-		console.error(`[copperline] trace write failed (${TRACE_FILE}): ${String(err)}`);
+function loadPolicy(): Policy {
+	const explicit = process.env.COPPERLINE_POLICY;
+	const candidates = [explicit, join(HERE, "..", "policy", "policy.yaml"), join(process.cwd(), "policy", "policy.yaml")].filter(Boolean) as string[];
+	const errors: string[] = [];
+	for (const path of candidates) {
+		try {
+			return loadPolicyFromString(readFileSync(path, "utf8"));
+		} catch (err) {
+			errors.push(`${path}: ${String(err)}`);
+		}
 	}
-
-	pendingProviderError = null;
-	pendingRetryCount = 0;
+	// Loud failure: a router that cannot read its policy must not invent one.
+	throw new Error(`copperline: could not load policy.yaml. Tried:\n${errors.join("\n")}`);
 }
+
+/** Rough token estimate for a provider payload, ~4 chars per token. */
+function estimatePrefixTokens(payload: unknown): number {
+	try {
+		return Math.ceil(JSON.stringify(payload ?? {}).length / 4);
+	} catch {
+		return 0;
+	}
+}
+
+/** Does this bash command look like a test run? Keywords, not magic. */
+const TEST_HINT = /(^|\s)(npm\s+(run\s+)?test|pytest|jest|vitest|go\s+test|cargo\s+test|mvn\s+test|tox|node\s+--test|unittest)(\s|$)/;
 
 export default function (pi: any) {
+	const policy = loadPolicy();
+	const traceFile = process.env.COPPERLINE_TRACE_FILE ?? join(process.env.COPPERLINE_TRACE_DIR ?? "traces", "decisions.jsonl");
+	const trace = new TraceWriter({
+		file: traceFile,
+		policyVersion: policy.policy_version,
+		taskId: process.env.COPPERLINE_TASK_ID ?? null,
+	});
+
+	const engineName = policy.engines.active;
+	if (engineName !== "rules") {
+		// engines/hosted.ts arrives in Phase 6. Failing loudly beats silently
+		// running a different engine than the policy names.
+		throw new Error(`copperline: engine "${engineName}" is not implemented yet; policy.engines.active must be "rules" for now`);
+	}
+
+	const router = new Router({ policy, engine: new RulesEngine(policy), trace, startModel: null });
+
+	/** Turn-local progress tracking. */
+	let turnHadSuccessfulTool = false;
+	let turnHadErrorTool = false;
+
+	async function applyDecision(ctx: any, opts: { newSubtask?: boolean } = {}): Promise<void> {
+		const outcome = router.decideForNextCall(opts);
+		if (!outcome || !outcome.decision.switched) return;
+		const target = modelByName(policy, outcome.decision.to_model);
+		try {
+			const found = ctx?.modelRegistry?.find?.(target.provider, target.id);
+			if (!found) {
+				console.error(`[copperline] model not in registry: ${target.provider}/${target.id}; staying put`);
+				return;
+			}
+			const ok = await pi.setModel(found);
+			if (!ok) console.error(`[copperline] setModel refused ${target.id} (no credentials for ${target.provider}?)`);
+		} catch (err) {
+			console.error(`[copperline] setModel failed: ${String(err)}`);
+		}
+	}
+
 	pi.on("session_start", async (event: any, ctx: any) => {
-		// model_select does not fire on session restore, so the starting model
-		// must be read here (Pi docs; CLAUDE.md tech notes).
-		currentModel = modelName(ctx?.model);
-		sessionId = event?.sessionId ?? ctx?.sessionId ?? null;
-		writeTrace({
+		// model_select does not fire on session restore, so read the starting
+		// model here.
+		trace.setSessionId(event?.sessionId ?? ctx?.sessionId ?? null);
+		const startId: string | undefined = ctx?.model?.id;
+		const known = startId ? policy.models.find((m) => m.id === startId) : undefined;
+		// Seed the router with the real starting model, so the first decision
+		// is a genuine switch and setModel is actually called (E7 bug).
+		if (known) router.setCurrentModel(known.name);
+		trace.write({
+			call_index: 0,
 			level: "session_start",
-			decision: { from_model: null, to_model: currentModel, effort: null, switched: false },
+			engine: null,
+			engine_input: { ctx_model: startId ?? null, recognised: Boolean(known) },
+			decision: { from_model: null, to_model: known?.name ?? null, effort: null, switched: false },
+			rule_fired: known ? `start:${known.name}` : "start:unknown_model_not_in_policy",
 		});
 	});
 
-	pi.on("before_provider_request", async (event: any, ctx: any) => {
-		callIndex += 1;
-		// payload.model is what is actually being sent, so it is the authority
-		// on which model this call used.
-		const payloadModel = event?.payload?.model ?? null;
-		currentModel = modelName(ctx?.model) ?? currentModel;
-		writeTrace({
-			level: "call",
-			engine_input: { payload_model: payloadModel },
-		});
-		// Observe only — see header.
-		return undefined;
+	// Capture the task text without altering it.
+	pi.on("input", async (event: any) => {
+		const text = typeof event?.text === "string" ? event.text : typeof event?.content === "string" ? event.content : null;
+		if (text) router.setTaskText(text);
+		return undefined; // never transform the input
 	});
 
-	pi.on("after_provider_response", async (event: any) => {
-		const status = event?.status ?? null;
-		if (typeof status === "number" && status >= 400) {
-			// Keep a provider failure distinct from a routing decision
-			// (CLAUDE.md trace schema notes, observations/E6).
-			pendingProviderError = {
-				code: status,
-				retry_after_s: event?.headers?.["retry-after"] ?? null,
-			};
-			// This hook also fires for retried attempts, so each extra 4xx/5xx
-			// on the same call counts as a retry.
-			pendingRetryCount += 1;
+	pi.on("before_provider_request", async (event: any) => {
+		router.noteCallStarted(estimatePrefixTokens(event?.payload));
+		return undefined; // READ-ONLY: never edit the request prefix
+	});
+
+	pi.on("after_provider_response", async (event: any, ctx: any) => {
+		const status = event?.status;
+		if (typeof status !== "number" || status < 400) return;
+		const retryAfterRaw = event?.headers?.["retry-after"];
+		const { shouldFallback } = router.recordProviderError({
+			code: status,
+			provider_name: event?.headers?.["x-provider-name"] ?? null,
+			retry_after_s: retryAfterRaw === undefined ? null : Number(retryAfterRaw),
+		});
+		if (!shouldFallback) return;
+
+		// Persistent failure: move to another model at the same tier or higher.
+		// This is NOT a routing switch and does not spend switch budget.
+		const fb = router.providerFallback();
+		if (!fb) return;
+		try {
+			const found = ctx?.modelRegistry?.find?.(fb.provider, fb.id);
+			if (found && (await pi.setModel(found))) router.applyProviderFallback(fb);
+		} catch (err) {
+			console.error(`[copperline] provider fallback failed: ${String(err)}`);
 		}
 	});
 
-	pi.on("model_select", async (event: any) => {
-		const from = modelName(event?.previousModel);
-		const to = modelName(event?.model);
-		currentModel = to ?? currentModel;
-		writeTrace({
-			level: "model_select",
-			// A real switch did occur here, but the stub did not choose it —
-			// `engine` stays null so nothing credits this to a router decision.
-			decision: { from_model: from, to_model: to, effort: null, switched: from !== to },
-			rule_fired: `source:${event?.source ?? "unknown"}`,
-		});
+	pi.on("tool_execution_end", async (event: any) => {
+		const name = String(event?.toolName ?? "");
+		const isError = Boolean(event?.isError);
+		if (isError) turnHadErrorTool = true;
+		else turnHadSuccessfulTool = true;
+
+		if (name === "bash" || name === "shell" || name === "run") {
+			const cmd = String(event?.args?.command ?? event?.args?.cmd ?? "");
+			if (TEST_HINT.test(cmd)) router.signalsView.recordTestRun(!isError);
+			else router.signalsView.recordCommand(!isError);
+		} else if (name === "edit" || name === "write" || name === "str_replace" || name === "apply_patch") {
+			const path = String(event?.args?.path ?? event?.args?.file_path ?? event?.args?.filename ?? "");
+			if (path) {
+				router.signalsView.recordEdit(path);
+				router.notePath(path);
+			}
+			if (isError) router.signalsView.recordCommand(false);
+		} else if (name === "read" || name === "cat") {
+			const path = String(event?.args?.path ?? event?.args?.file_path ?? "");
+			if (path) router.notePath(path);
+		}
+
+		// An error naming the arguments is a protocol failure, not a task
+		// failure: the model did not call the tool correctly.
+		const resultText = typeof event?.result === "string" ? event.result : JSON.stringify(event?.result ?? "");
+		if (isError && /invalid (argument|parameter|input)|schema|required property|unknown tool|validation/i.test(resultText)) {
+			router.signalsView.recordInvalidToolCall();
+		}
 	});
 
 	pi.on("message_end", async (event: any) => {
 		if (event?.message?.role !== "assistant") return undefined;
 		const u = event?.message?.usage ?? {};
-		writeTrace({
+		const modelId = String(event?.message?.model ?? "");
+		const known = policy.models.find((m) => m.id === modelId);
+		router.recordUsage({
+			cacheRead: u.cacheRead ?? 0,
+			cacheWrite: u.cacheWrite ?? 0,
+			uncachedInput: u.input ?? 0,
+			output: u.output ?? 0,
+			// Only a provider-supplied cost is a measurement; anything else is
+			// an estimate and must not be recorded as cost_usd.
+			costUsdFromProvider: u?.cost?.totalFromProvider ? (u.cost.total ?? null) : null,
+			model: known?.name ?? modelId,
+		});
+		trace.write({
+			call_index: router.stats().callIndex,
 			level: "usage",
+			engine: null,
+			engine_input: { message_model: modelId },
 			reported_usage: {
 				cache_read: u.cacheRead ?? 0,
 				cache_write: u.cacheWrite ?? 0,
 				uncached_input: u.input ?? 0,
 				output: u.output ?? 0,
-				// Only a provider-supplied cost is recorded as cost_usd; a
-				// locally computed one would be an estimate, not a measurement.
 				cost_usd: u?.cost?.totalFromProvider ? (u.cost.total ?? null) : null,
 			},
-			engine_input: { message_model: event?.message?.model ?? null },
 		});
-		return undefined;
+		return undefined; // never replace the message
+	});
+
+	pi.on("turn_end", async (event: any, ctx: any) => {
+		const progress = turnHadSuccessfulTool || (!turnHadErrorTool && (event?.toolResults?.length ?? 0) === 0);
+		router.signalsView.endTurn(progress);
+		turnHadSuccessfulTool = false;
+		turnHadErrorTool = false;
+
+		// Decide here: the turn's outcome is known and the next provider
+		// request has not been built yet (E4).
+		await applyDecision(ctx);
+		return undefined; // never propose context entries
+	});
+
+	// Compaction rewrites history, so the cache is cold regardless of elapsed time.
+	pi.on("session_compact", async () => {
+		router.noteCompaction();
+	});
+	pi.on("session_before_compact", async () => {
+		router.noteCompaction();
+	});
+
+	pi.on("model_select", async (event: any) => {
+		trace.write({
+			call_index: router.stats().callIndex,
+			level: "model_select",
+			engine: null,
+			rule_fired: `source:${event?.source ?? "unknown"}`,
+			decision: {
+				from_model: policy.models.find((m) => m.id === event?.previousModel?.id)?.name ?? event?.previousModel?.id ?? null,
+				to_model: policy.models.find((m) => m.id === event?.model?.id)?.name ?? event?.model?.id ?? null,
+				effort: null,
+				// Reported by Pi, not chosen here: this record observes the
+				// change, it does not claim credit for it.
+				switched: false,
+			},
+		});
+	});
+
+	pi.registerCommand("route", {
+		description: "Explain recent routing decisions; /route off pins one model",
+		handler: async (args: string, ctx: any) => {
+			const arg = (args ?? "").trim().toLowerCase();
+
+			if (arg === "off" || arg.startsWith("off ")) {
+				const requested = arg.split(/\s+/)[1];
+				const pinName = requested ?? router.currentModel ?? policy.models.at(-1)!.name;
+				try {
+					router.pin(pinName);
+				} catch {
+					ctx?.ui?.notify?.(`Unknown model "${pinName}". Known: ${policy.models.map((m) => m.name).join(", ")}`, "error");
+					return;
+				}
+				const target = modelByName(policy, pinName);
+				const found = ctx?.modelRegistry?.find?.(target.provider, target.id);
+				if (found) await pi.setModel(found);
+				ctx?.ui?.notify?.(`Routing OFF. Pinned to ${pinName} (${target.id}). Re-enable with /route on.`, "info");
+				return;
+			}
+
+			if (arg === "on") {
+				router.unpin();
+				ctx?.ui?.notify?.("Routing ON.", "info");
+				return;
+			}
+
+			if (arg === "receipt") {
+				ctx?.ui?.notify?.(receipt({ policy, records: trace.all(), usage: router.stats().usage, counterfactualModel: policy.models.at(-1)!.name }), "info");
+				return;
+			}
+
+			ctx?.ui?.notify?.(routeExplanation(trace.all(), 5), "info");
+		},
 	});
 
 	pi.on("session_shutdown", async () => {
-		writeTrace({ level: "session_shutdown", engine_input: { total_calls: callIndex } });
+		const text = receipt({ policy, records: trace.all(), usage: router.stats().usage, counterfactualModel: policy.models.at(-1)!.name });
+		trace.write({
+			call_index: router.stats().callIndex,
+			level: "receipt",
+			engine: null,
+			engine_input: { switches: router.stats().switches, calls: router.stats().callIndex, models_used: [...new Set(router.stats().usage.map((u) => u.model))] },
+		});
+		console.log(text);
 	});
 }

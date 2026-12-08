@@ -1,0 +1,323 @@
+/**
+ * The router core: holds session state and runs engine -> cost -> policy ->
+ * trace for each decision.
+ *
+ * Kept separate from index.ts (which only registers Pi hooks) so the whole
+ * decision path can be unit-tested with no Pi, no provider and no clock.
+ *
+ * WHEN decisions happen (E4): between calls. `decideForNextCall` is invoked
+ * after a call's outcome is known, and the model it picks takes effect on the
+ * NEXT call via pi.setModel. We never decide inside before_provider_request,
+ * because by then the payload is already built and the choice would silently
+ * apply one call later than the trace claims.
+ */
+
+import { estimate, type CostEstimate } from "./cost.ts";
+import type { Engine } from "./engines/types.ts";
+import { applyPolicy, fallbackModel, modelByName, type Decision, type Policy, type PolicyModel } from "./policy.ts";
+import { Signals } from "./signals.ts";
+import type { TraceProviderError, TraceRecord, TraceWriter } from "./trace.ts";
+
+export interface RouterOptions {
+	policy: Policy;
+	engine: Engine;
+	trace: TraceWriter;
+	/** Model the session starts on, as a policy model name. */
+	startModel?: string | null;
+	/** Injectable clock, in milliseconds. */
+	nowMs?: () => number;
+}
+
+export interface CallUsage {
+	cacheRead: number;
+	cacheWrite: number;
+	uncachedInput: number;
+	output: number;
+	costUsdFromProvider: number | null;
+	model: string;
+}
+
+export class Router {
+	readonly policy: Policy;
+	private engine: Engine;
+	private trace: TraceWriter;
+	private nowMs: () => number;
+	private signals: Signals;
+
+	private callIndex = 0;
+	private currentModelName: string | null;
+	private touchedPaths: string[] = [];
+	private taskText = "";
+	private switchesSoFar = 0;
+	private callsSinceLastSwitch = Number.MAX_SAFE_INTEGER;
+	private lastCallStartedMs: number | null = null;
+	private compactionSinceLastCall = false;
+	private lastPrefixTokens = 0;
+	private usage: CallUsage[] = [];
+
+	/** Set by `/route off`. While pinned, no decision is applied. */
+	private pinnedModel: string | null = null;
+
+	/** Consecutive provider failures on the current model. */
+	private consecutiveProviderErrors = 0;
+
+	constructor(opts: RouterOptions) {
+		this.policy = opts.policy;
+		this.engine = opts.engine;
+		this.trace = opts.trace;
+		this.nowMs = opts.nowMs ?? (() => Date.now());
+		this.currentModelName = opts.startModel ?? null;
+		this.signals = new Signals({
+			failed_commands_in_a_row: this.policy.step_up.hysteresis?.failed_commands_in_a_row ?? 0,
+			failing_test_runs_in_a_row: this.policy.step_up.hysteresis?.failing_test_runs_in_a_row ?? 0,
+			same_file_edits: this.policy.step_up.hysteresis?.same_file_edits ?? 0,
+			turns_without_progress: this.policy.step_up.hysteresis?.turns_without_progress ?? 0,
+		});
+	}
+
+	get currentModel(): string | null {
+		return this.currentModelName;
+	}
+
+	/**
+	 * Tell the router which model the session actually starts on.
+	 *
+	 * Must be called from session_start. Without it the first decision sees
+	 * `current = null`, records `switched: false`, and so never calls
+	 * setModel — leaving the provider on the starting model while the trace
+	 * claims the new one. That divergence was a real bug found in the first
+	 * end-to-end run (observations/E7).
+	 */
+	setCurrentModel(modelName: string | null): void {
+		this.currentModelName = modelName;
+	}
+
+	get isPinned(): boolean {
+		return this.pinnedModel !== null;
+	}
+
+	get signalsView(): Signals {
+		return this.signals;
+	}
+
+	setTaskText(text: string): void {
+		this.taskText = text ?? "";
+	}
+
+	notePath(path: string): void {
+		const p = path.replace(/\\/g, "/");
+		if (!this.touchedPaths.includes(p)) this.touchedPaths.push(p);
+	}
+
+	noteCompaction(): void {
+		this.compactionSinceLastCall = true;
+	}
+
+	/** Called when a request goes out, to measure cache warmth next time. */
+	noteCallStarted(prefixTokens: number): void {
+		this.callIndex++;
+		this.callsSinceLastSwitch = this.callsSinceLastSwitch === Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : this.callsSinceLastSwitch + 1;
+		// TTL is measured from request start (policy), so stamp it here.
+		this.lastCallStartedMs = this.nowMs();
+		this.lastPrefixTokens = prefixTokens;
+		this.compactionSinceLastCall = false;
+	}
+
+	recordUsage(u: CallUsage): void {
+		this.usage.push(u);
+		this.consecutiveProviderErrors = 0;
+	}
+
+	/**
+	 * Returns true when the model should be swapped for a healthier one.
+	 *
+	 * The error gets its OWN trace record rather than being attached to the
+	 * next decision. Attaching it meant a genuine switch landing on the same
+	 * record was excluded from switch counts by the very filter meant to stop
+	 * provider retries being miscounted — an undercount instead of an
+	 * overcount. Found in the second end-to-end run (observations/E7).
+	 */
+	recordProviderError(err: TraceProviderError): { shouldFallback: boolean; retryCount: number } {
+		this.consecutiveProviderErrors++;
+		const maxRetries = this.policy.provider_errors.max_retries ?? 0;
+		const shouldFallback = this.consecutiveProviderErrors > maxRetries;
+		this.trace.write({
+			call_index: this.callIndex,
+			level: "provider_error",
+			engine: null,
+			engine_input: { consecutive_on_current_model: this.consecutiveProviderErrors, max_retries: maxRetries, will_fall_back: shouldFallback },
+			// No decision on this record: a provider failure is not a routing
+			// decision, so there is nothing here for a switch count to read.
+			decision: null,
+			provider_error: err,
+			retry_count: this.consecutiveProviderErrors,
+		});
+		return { shouldFallback, retryCount: this.consecutiveProviderErrors };
+	}
+
+	/** Pin one model and stop routing (`/route off`). */
+	pin(modelName: string): void {
+		modelByName(this.policy, modelName); // throws if unknown
+		this.pinnedModel = modelName;
+		this.currentModelName = modelName;
+	}
+
+	unpin(): void {
+		this.pinnedModel = null;
+	}
+
+	private expectedRemainingCalls(): number {
+		const total = this.policy.switching.expected_total_calls_per_task ?? 0;
+		return Math.max(0, total - this.callIndex);
+	}
+
+	private secondsSinceLastCall(): number {
+		if (this.lastCallStartedMs === null) return Number.POSITIVE_INFINITY;
+		return (this.nowMs() - this.lastCallStartedMs) / 1000;
+	}
+
+	/** Price the move from the current model to a candidate. */
+	priceAgainst(candidate: PolicyModel): CostEstimate {
+		const from = this.currentModelName ? modelByName(this.policy, this.currentModelName) : candidate;
+		return estimate(this.policy, {
+			fromModel: from,
+			toModel: candidate,
+			prefixTokens: this.lastPrefixTokens,
+			secondsSinceLastCall: this.secondsSinceLastCall(),
+			expectedRemainingCalls: this.expectedRemainingCalls(),
+			expectedOutputTokensPerCall: this.policy.switching.expected_output_tokens_per_call ?? 0,
+			compactionSinceLastCall: this.compactionSinceLastCall,
+		});
+	}
+
+	/**
+	 * Decide the model for the next call, trace it, and return the decision.
+	 * Returns null when routing is off.
+	 */
+	decideForNextCall(opts: { newSubtask?: boolean } = {}): { decision: Decision; estimate: CostEstimate; record: TraceRecord } | null {
+		if (this.pinnedModel !== null) {
+			this.trace.write({
+				call_index: this.callIndex,
+				level: "routing_off",
+				engine: null,
+				rule_fired: `pinned:${this.pinnedModel}`,
+				decision: { from_model: this.pinnedModel, to_model: this.pinnedModel, effort: null, switched: false },
+			});
+			return null;
+		}
+
+		const signals = this.signals.summary();
+		const suggestion = this.engine.suggest({
+			taskText: this.taskText,
+			touchedPaths: [...this.touchedPaths],
+			signals,
+			callIndex: this.callIndex,
+			currentModel: this.currentModelName,
+		});
+
+		const candidate = modelByName(this.policy, suggestion.model);
+		const est = estimate(this.policy, {
+			fromModel: this.currentModelName ? modelByName(this.policy, this.currentModelName) : candidate,
+			toModel: candidate,
+			prefixTokens: this.lastPrefixTokens,
+			secondsSinceLastCall: this.secondsSinceLastCall(),
+			expectedRemainingCalls: this.expectedRemainingCalls(),
+			expectedOutputTokensPerCall: this.policy.switching.expected_output_tokens_per_call ?? 0,
+			compactionSinceLastCall: this.compactionSinceLastCall,
+			newSubtask: opts.newSubtask,
+		});
+
+		const decision = applyPolicy(this.policy, suggestion, this.currentModelName, this.touchedPaths, signals, {
+			cacheWarm: est.cache_warm,
+			expectedRemainingCalls: this.expectedRemainingCalls(),
+			breakEvenCalls: est.break_even_calls,
+			switchesSoFar: this.switchesSoFar,
+			callsSinceLastSwitch: this.callsSinceLastSwitch,
+			coldCacheReason: est.cold_cache_reason,
+		});
+
+		const record = this.trace.write({
+			call_index: this.callIndex,
+			level: opts.newSubtask ? "subtask" : "call",
+			engine: this.engine.name,
+			engine_input: {
+				touched_paths: this.touchedPaths.slice(0, 10),
+				signals: signals.counters,
+				immediate: signals.immediate,
+				hysteresis_met: signals.hysteresisMet,
+				clean_turns: signals.cleanTurns,
+				expected_remaining_calls: this.expectedRemainingCalls(),
+			},
+			engine_output: { model: suggestion.model, effort: suggestion.effort, confidence: suggestion.confidence, reason: suggestion.reason },
+			rule_fired: decision.rule_fired,
+			decision: {
+				from_model: decision.from_model,
+				to_model: decision.to_model,
+				effort: decision.effort,
+				switched: decision.switched,
+				blocked_by: decision.blocked_by,
+				wanted_model: decision.wanted_model,
+				mandatory: decision.mandatory,
+			},
+			estimate: {
+				prefix_tokens: est.prefix_tokens,
+				seconds_since_last_call: Number.isFinite(est.seconds_since_last_call) ? est.seconds_since_last_call : -1,
+				cache_ttl_s: est.cache_ttl_s,
+				cache_warm: est.cache_warm,
+				stay_cost: est.stay_cost,
+				switch_cost: est.switch_cost,
+				unit: est.unit,
+				// null, not MAX_SAFE_INTEGER: "9007199254740991 calls" reads as
+				// a computed number when it means "switching never repays".
+				break_even_calls: est.never_breaks_even ? null : est.break_even_calls,
+				never_breaks_even: est.never_breaks_even,
+				cold_cache_reason: est.cold_cache_reason,
+				prices_are_stand_in: est.prices_are_stand_in,
+				cache_observed: est.cache_observed,
+			},
+			// Provider errors live on their own records (see recordProviderError),
+			// so a decision record never carries one. That keeps switch counts
+			// readable without a provider outage distorting them.
+			provider_error: null,
+			retry_count: 0,
+		});
+
+		// Commit the decision to session state.
+		if (decision.switched) {
+			this.switchesSoFar++;
+			this.callsSinceLastSwitch = 0;
+			this.currentModelName = decision.to_model;
+			const steppedUp = decision.rule_fired.startsWith("step_up");
+			if (steppedUp) this.signals.onStepUpApplied();
+			else if (decision.rule_fired.startsWith("step_down")) this.signals.onStepDownApplied();
+		} else if (this.currentModelName === null) {
+			this.currentModelName = decision.to_model;
+		}
+
+		return { decision, estimate: est, record };
+	}
+
+	/** Model to move to after repeated provider failures. Not a switch. */
+	providerFallback(): PolicyModel | null {
+		if (this.currentModelName === null) return null;
+		return fallbackModel(this.policy, this.currentModelName);
+	}
+
+	applyProviderFallback(model: PolicyModel): void {
+		this.currentModelName = model.name;
+		this.consecutiveProviderErrors = 0;
+		// Deliberately does NOT touch switchesSoFar: a provider outage must not
+		// consume the task's switch budget (policy.provider_errors.counts_as_switch).
+	}
+
+	stats() {
+		return {
+			callIndex: this.callIndex,
+			switches: this.switchesSoFar,
+			currentModel: this.currentModelName,
+			pinned: this.pinnedModel,
+			usage: [...this.usage],
+			touchedPaths: [...this.touchedPaths],
+		};
+	}
+}

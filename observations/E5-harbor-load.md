@@ -204,3 +204,73 @@ one that makes Friday's held-out runs practical at all.
 stub extension (4 trace lines, `traces/decisions.jsonl`). The Harbor run itself
 spent **zero** model requests, because setup failed before Pi ran. The
 `--install-only` recon and the rejected-config attempt also cost nothing.
+
+---
+
+## Addendum (2026-12-08, after the first attempt) — path correction
+
+**`/tmp/harbor-pi-agent/extensions/` would NOT have been discovered in our
+configuration.** Confirmed from `harbor/agents/installed/pi.py`:
+
+```python
+models_json = self._build_custom_models_json(access, model_id)
+use_isolated_config = models_json is not None or bool(self.mcp_servers)
+pi_env_prefix = ""
+...
+if use_isolated_config:
+    pi_env_prefix = f"{_PI_CONFIG_DIR_ENV}={shlex.quote(_REMOTE_PI_CONFIG_DIR.as_posix())} "
+```
+
+`_REMOTE_PI_CONFIG_DIR` is indeed `/tmp/harbor-pi-agent`, but Harbor only
+exports `PI_CODING_AGENT_DIR` when `use_isolated_config` is true — that is,
+when it writes a custom `models.json` **or** when MCP servers are configured.
+
+Our run is plain OpenRouter with no MCP servers, and the job log confirms
+Harbor did not inject a model config: `base URL=https://openrouter.ai/api/v1
+(best guess; not injected)`. So `models_json is None`, `use_isolated_config` is
+false, and **Pi keeps its default agent directory** — discovery happens at
+`$HOME/.pi/agent/extensions/`, not under `/tmp/harbor-pi-agent/`.
+
+Consequence for the mount: the target must be `$HOME/.pi/agent/extensions/` for
+the agent user, or both paths should be mounted to cover either case. `$HOME`
+for the agent user inside the task container is still unconfirmed — the setup
+timeout (G9) meant no container survived long enough to inspect. Determining it
+is a prerequisite for the plan below.
+
+## Next step — the "mounted toolchain" plan (owner-approved, NOT done today)
+
+Deferred to Wed night / Thu. The point is to install the toolchain **once** on
+the host and mount it, so no task container ever pays install cost or needs
+network during a scored run. This removes G9 rather than working around it.
+
+1. **Build the toolchain once into a host folder**, for example
+   `vendor/linux-x64/`: Node 22 (official linux-x64 tarball), Pi 1.8.0
+   installed into it with `npm install -g --ignore-scripts
+   @earendil-works/pi-coding-agent@1.8.0`, plus our extension as a package
+   directory with a `package.json` carrying a `pi.extensions` field.
+2. **Check the binary actually runs in the task container first.** The
+   `hello-world` image must be linux **x86_64** and **glibc** (not musl, which
+   would need a different Node build). Verify with `node --version` and
+   `pi --version` inside that image **before** wiring any of the rest — a
+   mismatched libc fails in a way that looks like a Harbor problem.
+3. **Mount it read-only** into each task container with `--mounts`, using the
+   long Compose syntax that is already known to validate:
+   `[{"type":"bind","source":"<host>/vendor/linux-x64","target":"/opt/copperline","read_only":true}]`
+4. **Add a stub `~/.nvm/nvm.sh`** that puts the mounted Node on `PATH`, because
+   Harbor unconditionally runs `. ~/.nvm/nvm.sh;` before `pi`. A stub that
+   simply exports `PATH=/opt/copperline/bin:$PATH` satisfies that line without
+   nvm being present. This file must be writable, so it cannot live in the
+   read-only mount.
+5. **Run with `--ak skip_install=true`** so Harbor does not try to install Pi
+   at all (`InstalledAgentOptions.skip_install`: "Skip installing the agent;
+   the environment must already provide it").
+6. Keep `/harbor-traces` mounted **writable** for the trace output, and mount
+   the CA PEM with `--ae NODE_EXTRA_CA_CERTS=<path>` so Node inside the
+   container trusts the intercepting root CA (see G12). Note `curl` and `apt`
+   use different trust stores, so if either is still needed at run time they
+   require `CURL_CA_BUNDLE` / `SSL_CERT_FILE` as well — with
+   `skip_install=true` neither should be needed.
+7. Only then re-test extension discovery, and prove the trace line.
+
+Open question to resolve in step 2: the agent user's `$HOME` inside the task
+container, which decides the discovery target in step 3.

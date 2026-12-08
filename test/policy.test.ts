@@ -1,0 +1,264 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { applyPolicy, fallbackModel, floorTierFor, globToRegExp, loadPolicyFromString, type EngineSuggestion, type Policy, type StepSignals, type SwitchContext } from "../src/policy.ts";
+
+function realPolicy(): Policy {
+	return loadPolicyFromString(readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8"));
+}
+
+/**
+ * A complete, valid minimal policy. Every required section is present, because
+ * the loader deliberately refuses to invent rules that are not in the YAML
+ * (CLAUDE.md #8). Tests override one piece at a time to isolate one rule.
+ */
+function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engineActive?: string } = {}): string {
+	const modelTier = opts.modelTier ?? "cheap";
+	const engineActive = opts.engineActive ?? "rules";
+	const floorLines = opts.floorTier === null || opts.floorTier === undefined ? ["floors:"] : ["floors:", '  - path_glob: "p/**"', `    min_tier: ${opts.floorTier}`, '    reason: "test"'];
+	return [
+		'policy_version: "1"',
+		"tiers:",
+		"  - cheap",
+		"  - strong",
+		"models:",
+		"  - name: x",
+		`    tier: ${modelTier}`,
+		'    id: "a/b"',
+		"    input_usd_per_mtok: 1",
+		"    output_usd_per_mtok: 1",
+		...floorLines,
+		"step_up:",
+		"  immediate:",
+		"    - invalid_tool_call",
+		"  hysteresis:",
+		"    failed_commands_in_a_row: 2",
+		"  max_tiers_per_step: 1",
+		"step_down:",
+		"  clean_turns_required: 3",
+		"  max_tiers_per_step: 1",
+		"  never_below_floor: true",
+		"switching:",
+		"  max_switches_per_task: 3",
+		"  min_calls_between_switches: 2",
+		"  block_when_warm_and_below_breakeven: true",
+		"effort:",
+		"  mode: never_change",
+		"provider_errors:",
+		"  max_retries: 2",
+		"engines:",
+		`  active: ${engineActive}`,
+		"  available:",
+		"    - rules",
+	].join("\n");
+}
+
+const noSignals: StepSignals = { immediate: [], hysteresisMet: [], cleanTurns: 0 };
+/** Switch context that blocks nothing, so each test isolates one rule. */
+const openSwitch: SwitchContext = { cacheWarm: false, expectedRemainingCalls: 100, breakEvenCalls: 1, switchesSoFar: 0, callsSinceLastSwitch: 99, coldCacheReason: null };
+const eng = (model: string): EngineSuggestion => ({ model, effort: null, confidence: 0.5, reason: "test" });
+
+test("loads and validates the real policy file", () => {
+	const p = realPolicy();
+	assert.equal(p.policy_version, "0.1.0");
+	assert.deepEqual(p.tiers, ["cheap", "mid", "strong"]);
+	assert.equal(p.models.length, 3);
+	assert.equal(p.effort.mode, "never_change");
+});
+
+test("rejects a model whose tier is not declared", () => {
+	assert.throws(() => loadPolicyFromString(minimalSrc({ modelTier: "nope" })), /tier "nope" which is not in tiers/);
+});
+
+test("rejects a floor naming an unknown tier (a silent floor is the worst bug)", () => {
+	assert.throws(() => loadPolicyFromString(minimalSrc({ floorTier: "titanium" })), /min_tier "titanium" is not a known tier/);
+});
+
+test("rejects an active engine that is not available", () => {
+	assert.throws(() => loadPolicyFromString(minimalSrc({ engineActive: "psychic" })), /engines.active "psychic" is not in engines.available/);
+});
+
+test("a policy with no floors is allowed, and then nothing is floored", () => {
+	const p = loadPolicyFromString(minimalSrc({ floorTier: null }));
+	assert.deepEqual(p.floors, []);
+	assert.equal(floorTierFor(p, ["payments/anything.ts"]).tier, null);
+});
+
+test("required sections are not invented when absent (policy.yaml is the only source of rules)", () => {
+	// Drop the whole step_up block. The loader must refuse rather than default
+	// thresholds that no reviewer could find in the YAML.
+	const kept: string[] = [];
+	let skipping = false;
+	for (const line of minimalSrc().split(/\n/)) {
+		if (line === "step_up:") {
+			skipping = true;
+			continue;
+		}
+		if (skipping) {
+			if (line.startsWith(" ")) continue;
+			skipping = false;
+		}
+		kept.push(line);
+	}
+	const withoutStepUp = kept.join("\n");
+	assert.ok(!withoutStepUp.includes("step_up"), "fixture really has no step_up section");
+	assert.throws(() => loadPolicyFromString(withoutStepUp), /missing step_up/);
+});
+
+test("glob: ** spans separators, * does not", () => {
+	assert.ok(globToRegExp("payments/**").test("payments/ledger/post.ts"));
+	assert.ok(globToRegExp("payments/**").test("payments/a.ts"));
+	assert.ok(!globToRegExp("payments/**").test("src/payments/a.ts"));
+	assert.ok(globToRegExp("*.ts").test("a.ts"));
+	assert.ok(!globToRegExp("*.ts").test("a/b.ts"));
+});
+
+test("floors: highest matching floor wins, and backslashes are normalised", () => {
+	const p = realPolicy();
+	assert.equal(floorTierFor(p, ["docs/readme.md"]).tier, null);
+	assert.equal(floorTierFor(p, ["payments/ledger.ts"]).tier, "strong");
+	assert.equal(floorTierFor(p, ["auth/session.ts"]).tier, "strong");
+	assert.equal(floorTierFor(p, ["payments\\win\\path.ts"]).tier, "strong");
+});
+
+// The headline rule: CLAUDE.md #7.
+test("floor overrides the engine even when the engine says cheap", () => {
+	const p = realPolicy();
+	const d = applyPolicy(p, eng("cheap"), null, ["payments/ledger.ts"], noSignals, openSwitch);
+	assert.equal(d.to_model, "strong");
+	assert.match(d.rule_fired, /^floor:payments/);
+	assert.equal(d.mandatory, true);
+});
+
+test("floor cannot be undercut by a step-down", () => {
+	const p = realPolicy();
+	const d = applyPolicy(p, eng("cheap"), "strong", ["auth/login.ts"], { immediate: [], hysteresisMet: [], cleanTurns: 10 }, openSwitch);
+	assert.equal(d.to_model, "strong");
+	assert.equal(d.switched, false);
+});
+
+test("a floor-driven upgrade is mandatory and ignores the switch budget", () => {
+	const p = realPolicy();
+	const exhausted: SwitchContext = { ...openSwitch, switchesSoFar: 99, callsSinceLastSwitch: 0, cacheWarm: true, expectedRemainingCalls: 0, breakEvenCalls: 50 };
+	const d = applyPolicy(p, eng("cheap"), "cheap", ["payments/x.ts"], noSignals, exhausted);
+	assert.equal(d.to_model, "strong");
+	assert.equal(d.switched, true);
+	assert.equal(d.mandatory, true);
+	assert.equal(d.blocked_by, null);
+});
+
+test("step-up fires on an immediate signal, one tier", () => {
+	const p = realPolicy();
+	const d = applyPolicy(p, eng("cheap"), "cheap", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, openSwitch);
+	assert.equal(d.to_model, "mid");
+	assert.equal(d.switched, true);
+	assert.match(d.rule_fired, /step_up:invalid_tool_call/);
+});
+
+test("step-up from mid reaches strong and stops at the top", () => {
+	const p = realPolicy();
+	const d1 = applyPolicy(p, eng("cheap"), "mid", [], { immediate: [], hysteresisMet: ["failed_commands_in_a_row"], cleanTurns: 0 }, openSwitch);
+	assert.equal(d1.to_model, "strong");
+	const d2 = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: ["failed_commands_in_a_row"], cleanTurns: 0 }, openSwitch);
+	assert.equal(d2.to_model, "strong");
+	assert.equal(d2.switched, false);
+});
+
+test("step-down needs the full clean-turn count and moves one tier", () => {
+	const p = realPolicy();
+	const twoClean = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 2 }, openSwitch);
+	assert.equal(twoClean.to_model, "strong", "2 clean turns is below the threshold of 3");
+	assert.equal(twoClean.switched, false);
+
+	const threeClean = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 3 }, openSwitch);
+	assert.equal(threeClean.to_model, "mid", "one tier at a time, not straight to cheap");
+	assert.equal(threeClean.switched, true);
+	assert.match(threeClean.rule_fired, /step_down:clean_turns=3/);
+});
+
+test("step-up wins over step-down when both could apply", () => {
+	const p = realPolicy();
+	const d = applyPolicy(p, eng("cheap"), "cheap", [], { immediate: ["broken_output_format"], hysteresisMet: [], cleanTurns: 10 }, openSwitch);
+	assert.equal(d.to_model, "mid");
+});
+
+test("with no signals the engine may escalate but not cheapen", () => {
+	const p = realPolicy();
+	const up = applyPolicy(p, eng("strong"), "cheap", [], noSignals, openSwitch);
+	assert.equal(up.to_model, "strong", "engine escalation is allowed");
+
+	const down = applyPolicy(p, eng("cheap"), "strong", [], noSignals, openSwitch);
+	assert.equal(down.to_model, "strong", "cheapening requires earned clean turns");
+	assert.match(down.rule_fired, /^hold:strong/);
+});
+
+test("switch budget blocks a non-mandatory switch and names the rule", () => {
+	const p = realPolicy();
+	const sw: SwitchContext = { ...openSwitch, switchesSoFar: 3 };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], noSignals, sw);
+	assert.equal(d.switched, false);
+	assert.equal(d.to_model, "cheap");
+	assert.equal(d.wanted_model, "strong");
+	assert.match(d.blocked_by!, /switch_budget_exhausted:3\/3/);
+});
+
+test("min calls between switches blocks a switch", () => {
+	const p = realPolicy();
+	const sw: SwitchContext = { ...openSwitch, callsSinceLastSwitch: 1 };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], noSignals, sw);
+	assert.equal(d.switched, false);
+	assert.match(d.blocked_by!, /min_calls_between_switches:1<2/);
+});
+
+// The break-even rule exists to stop a MONEY-SAVING switch that cannot repay
+// the cache re-warm, so it is tested with a downgrade (strong -> cheap). Using
+// an upgrade here would be the wrong premise: see the test below.
+test("warm cache below break-even blocks a downgrade", () => {
+	const p = realPolicy();
+	const sw: SwitchContext = { ...openSwitch, cacheWarm: true, expectedRemainingCalls: 2, breakEvenCalls: 9 };
+	const d = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 3 }, sw);
+	assert.equal(d.switched, false);
+	assert.match(d.blocked_by!, /warm_cache_below_breakeven:remaining=2<breakeven=9/);
+});
+
+test("warm cache above break-even allows the downgrade", () => {
+	const p = realPolicy();
+	const sw: SwitchContext = { ...openSwitch, cacheWarm: true, expectedRemainingCalls: 40, breakEvenCalls: 9 };
+	const d = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 3 }, sw);
+	assert.equal(d.switched, true);
+});
+
+// Regression guard for a real bug found while wiring the router: the
+// break-even gate was blocking step-ups. A dearer model NEVER breaks even on
+// cost, so pricing an upgrade as if it had to repay itself disabled step-up
+// entirely. Cost is still priced and traced for upgrades; it is not a veto.
+test("break-even never blocks an upgrade, which is justified by signals not cost", () => {
+	const p = realPolicy();
+	const hopeless: SwitchContext = { ...openSwitch, cacheWarm: true, expectedRemainingCalls: 1, breakEvenCalls: Number.MAX_SAFE_INTEGER };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, hopeless);
+	assert.equal(d.switched, true, "a step-up must not be vetoed on cost grounds");
+	assert.equal(d.blocked_by, null);
+});
+
+test("a cold cache reason is recorded on the decision", () => {
+	const p = realPolicy();
+	const sw: SwitchContext = { ...openSwitch, coldCacheReason: "idle_exceeds_ttl" };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], noSignals, sw);
+	assert.equal(d.switched, true);
+	assert.match(d.rule_fired, /cold_cache:idle_exceeds_ttl/);
+});
+
+test("effort is never set by the policy", () => {
+	const p = realPolicy();
+	for (const signals of [noSignals, { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }]) {
+		const d = applyPolicy(p, eng("mid"), "cheap", [], signals as StepSignals, openSwitch);
+		assert.equal(d.effort, null);
+	}
+});
+
+test("provider-error fallback never downgrades", () => {
+	const p = realPolicy();
+	assert.equal(fallbackModel(p, "cheap")!.name, "mid");
+	assert.equal(fallbackModel(p, "mid")!.name, "strong");
+	assert.equal(fallbackModel(p, "strong"), null, "nothing at or above strong remains");
+});
