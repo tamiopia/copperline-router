@@ -7,7 +7,20 @@ the warm prompt cache** before it happens. Every decision is one JSONL line,
 explained by `/route`, summarised in an end-of-task receipt, and routing turns
 off with one command.
 
-Status: **Phase 0 (environment)**. Not yet a working plugin.
+Status: **Phase 0 complete** (environment verified, model pool locked).
+Not yet a working plugin — the routing code lands in Phase 5.
+
+Model pool (all free tier, three vendors; see `observations/models.md`):
+
+| Role | Model |
+|---|---|
+| strong | `nvidia/nemotron-3-ultra-550b-a55b:free` |
+| mid | `particle-ai/particle-1:free` |
+| cheap | `liquid/lfm-3-1.7b:free` |
+
+All three verified to issue a real tool call through Pi. Note that every free
+model prices at 0 / 0, so the free tier proves the plumbing but **cannot**
+demonstrate cost savings — see KNOWN_GAPS G6.
 
 ## Install
 

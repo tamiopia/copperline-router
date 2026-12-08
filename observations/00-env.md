@@ -79,29 +79,70 @@ From `pi --help` and `pi auth --help` inside the image (full output in
 | `--no-extensions, -ne` | A clean way to run a true control config (routing off) in A/B runs. |
 | `--system-prompt` / `--append-system-prompt` | Noted as things we must NOT use per call (CLAUDE.md #6 — front-of-request changes are a cache miss). |
 
-## Owner-only steps still outstanding
+## Owner-gated steps — now complete
 
-These need the human (DEVELOPMENT_PLAN Phase 0, 👤):
-
-1. Create the OpenRouter account and key; `cp .env.example .env` and fill in
-   `OPENROUTER_API_KEY`.
-2. Choose 2 free models from **different vendors** that support tool calling;
-   record ids and prices in `models.md`.
-3. Run one tiny prompt per model.
+1. ~~Create the OpenRouter account and key~~ — **done**, key verified ready
+   via `pi auth check` (no LLM call spent).
+2. ~~Choose free models from **different vendors** that support tool calling~~
+   — **done**, pool locked at nvidia / particle-ai / liquid. The originally
+   chosen `google/gemma-4-31b-it:free` was dropped: 429 on Google's shared
+   free pool on both attempts.
+3. ~~Run one tiny prompt per model~~ — **done**, see the table above.
 
 ## One successful call per model
 
+Key readiness, with no LLM call spent:
+
+    $ pi auth check --provider openrouter --json
+    {"status":"ready","provider":"openrouter","authType":"api_key"}
+
 | Model id | Call succeeded? | Evidence |
 |---|---|---|
-| missing | missing | missing |
-| missing | missing | missing |
+| `nvidia/nemotron-3-ultra-550b-a55b:free` | yes | replied `OK`; real `read` tool call returned `# Known gaps` |
+| `particle-ai/particle-1:free` | yes | replied `OK`; tool call returned `# Known gaps` on 2nd attempt (one transient 429) |
+| `liquid/lfm-3-1.7b:free` | yes | replied `OK`; tool call returned `# Known gaps` |
+| `recursive/flint-v1.1:free` | yes | replied `OK` (tested as a cheap-tier candidate, not in the final pool) |
+| `google/gemma-4-31b-it:free` | **no — 429 upstream** | `limit_source: upstream_provider_shared_pool`, `provider_name: Google AI Studio`; failed on two attempts |
+
+Details and exact commands: `models.md`. Requests spent: **11 of the 50/day**,
+4 of them upstream 429s.
+
+### Pool locked
+
+| Role | Model id | Vendor |
+|---|---|---|
+| strong | `nvidia/nemotron-3-ultra-550b-a55b:free` | nvidia |
+| mid | `particle-ai/particle-1:free` | particle-ai |
+| cheap | `liquid/lfm-3-1.7b:free` | liquid |
+
+Three vendors. All three verified to tool-call through Pi, including the 1.7B
+cheap tier.
 
 ## Conclusion
 
-The sandbox is built and verified: Pi 1.8.0 runs as a non-root user on Node
-v22.23.5 inside a digest-pinned image, the repo bind mount is writable so
-traces can be produced, and `run.sh` refuses to start without a key file. The
-Pi CLI exposes `--list-models`, `-e` for extensions and a `--thinking` level
-set that the policy will reuse verbatim. What remains for Phase 0 is entirely
-owner-gated: the key and the two model choices. No LLM call has been made yet,
-so none of the 50/day free-tier budget has been spent.
+Phase 0 is complete. The sandbox is built and verified end to end: Pi 1.8.0
+runs as a non-root user on Node v22.23.5 inside a digest-pinned image, the repo
+bind mount is writable so traces can be produced, and `run.sh` refuses to start
+without a key file. The OpenRouter key is live, confirmed by `pi auth check`
+without spending a request.
+
+The model pool is locked at three vendors — nvidia 550B (strong),
+particle-ai particle-1 (mid), liquid lfm-3-1.7b (cheap) — and **all three were
+made to issue a real tool call** through Pi against the bind-mounted repo, not
+merely advertised as tool-capable. The two large models also accept
+`reasoning_effort`, so effort routing is exercisable.
+
+Two findings are recorded as gaps rather than smoothed over, because both
+change what Week 1 can honestly claim:
+
+- **G6:** every free model prices at 0 / 0, so the free tier cannot demonstrate
+  switch economics at all. A "cost saved" of $0 vs $0 is meaningless, and
+  Phase 3's `>= 3x` price ratio is arithmetically impossible here. Real cost
+  numbers need paid credits.
+- **G8:** free models come from upstream *shared* pools and 429 independently of
+  our quota — 4 of 11 requests failed this way, one model persistently. This is
+  a live risk to the Friday held-out runs and means the trace schema must
+  separate a provider 429 from a router decision, or FAILURES.md will blame the
+  router for failures it did not cause.
+
+11 of the 50 daily requests were spent.
