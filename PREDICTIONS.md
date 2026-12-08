@@ -1,206 +1,239 @@
 # PREDICTIONS
 
 **Frozen at the interim commit.** The owner fills every `P = __`; the reasons
-and detection rules below are drafted from named plugin features, experiments
-and commits, and should be edited rather than trusted.
+and detection rules below are drafted and should be edited rather than trusted.
+
+Admitted incidents: **I1, I2, I5, I6, I7** (see `interim/INCIDENTS.md`).
+
+## What is being predicted
+
+Each `P` is the probability that **the class of failure defined by that
+incident's detection rule occurs at least once inside the window**.
+
+This is deliberately a claim about the *class*, not about the specific bug we
+already found and fixed. The detection rule is the definition: if a new,
+different defect trips the same rule, the prediction resolves yes. A fixed bug
+recurring would also trip it, but is not what the number is mainly about. The
+rules are written to be mechanical, so "did this class occur" is decided by a
+script over trace files rather than by judgement.
 
 ## Window
 
-A prediction is about **runs that start after the interim commit**. Anything in
-`observations/` or `runs/tuning/` dated before that commit is evidence for the
-reasoning, never a confirmation of the prediction. Concretely:
+- **Opens:** the commit tagged `interim`.
+- **Closes:** the final submission (Sat 12 Dec, 23:00 EAT).
+- **Counted:** every Harbor run under `runs/`, and every local routed run whose
+  trace lands in `traces/` or `observations/raw/`, where the run *started*
+  after the interim commit.
+- **Excluded:** replays via `scripts/replay.ts`. Replay makes no provider calls
+  and re-evaluates old traces, so it cannot produce a new occurrence; counting
+  it would let us manufacture confirmations.
+- **Excluded:** everything listed under "Earlier occurrences" below.
 
-- window opens: the commit tagged `interim`
-- window closes: the final submission (Sat 12 Dec, 23:00 EAT)
-- counted runs: every Harbor run in `runs/` plus every local routed run whose
-  trace lands in `traces/` or `observations/raw/`
-- excluded: re-runs of a trace through `scripts/replay.ts`, because replay
-  makes no provider calls and cannot produce a new incident
+## Earlier occurrences — recorded, not scored
 
-Each `P` is the probability that the incident occurs **at least once** inside
-that window.
+Four of the five classes have already been observed **before** the window, in
+the course of building the plugin. They are listed so the reasoning is
+checkable and so nobody later mistakes them for confirmations:
+
+| Class | Earlier occurrence | Where | Fixed in |
+|---|---|---|---|
+| I1 | trace claimed `strong` while all 6 calls ran on `cheap` | `observations/E7-e2e-routing.md` | `76edc62` |
+| I2 | receipt printed `made 0` switches with a two-model mix | `observations/E7-e2e-routing.md` | `e846200` |
+| I6 | test failures counted as `failed_commands_in_a_row` | `observations/G15-signal-test.md` | `e846200` |
+| I7 | `retry_count` reset on every 429, fallback never fired | `observations/G15-signal-test.md` | `e846200` |
+
+I5 has **no** earlier occurrence of the class: the TTL mechanism is measured
+(E3) but no run has yet produced a receipt whose savings figure was shown to be
+wrong. The local runs so far were far too fast to exceed the TTL — calls were
+1–8 s apart.
+
+None of the four rows above count towards any `P`. They are the reason the
+priors are not near zero, which is a different thing from being evidence that
+the prediction came true.
 
 ## How FAILURES.md will score these
 
-For each incident: did it happen (yes/no) by the detection rule below, judged
-from trace files and run artefacts only, never from memory. Brier score is then
-computed per prediction and averaged, with the resolved outcome and the
-deciding file named for every row. A prediction with no detection rule cannot
-be scored and does not belong here.
+For each class: did it occur (yes/no) by the detection rule, judged from trace
+files and run artefacts only. Brier score computed per prediction and averaged,
+with the resolved outcome and the deciding file named for every row. Any
+prediction whose rule never became checkable (for example because too few runs
+happened) is reported as **unresolved** and excluded from the average, with the
+exclusion stated rather than quietly dropped.
 
 ---
 
-## I1 — The receipt names a model the bill does not
+## I1 — Router state diverges from provider state
 
 **P = __**
 
-**Reason (draft).** This already happened once, in the first end-to-end run
-(`observations/E7-e2e-routing.md`, before commit `76edc62`): the trace claimed
-`strong` while all six calls ran on `cheap`. The cause was that
-`session_start` never seeded the router's current model, so the first decision
-recorded `switched: false` and `pi.setModel` was never called — a direct
-consequence of E4's finding that only an actual switch needs to reach Pi.
+**Class.** The router's recorded belief about which model is in use disagrees
+with what the provider actually served, in the same run.
 
-Arguing for a low probability: the specific hole is fixed and has two
-regression tests (`a seeded starting model makes the first escalation a real
-switch`). Arguing for a non-trivial probability: the fix depends on
-`ctx.model.id` matching a model declared in `policy.yaml`, and the trace
-records `start:unknown_model_not_in_policy` when it does not — which is exactly
-the state a Harbor run could produce, because Harbor picks the model from its
-own `-m` flag. The class of bug (router state diverging from provider state) is
-not closed by fixing one instance of it.
+**Reason (draft).** The specific hole is closed: `session_start` now seeds the
+router from `ctx.model`, with two regression tests. But the class is wider than
+the fix. The seeding depends on `ctx.model.id` matching a model declared in
+`policy.yaml`, and the trace has a dedicated value for when it does not —
+`start:unknown_model_not_in_policy`. A Harbor run is exactly the case that can
+produce it, because Harbor selects the model from its own `-m` flag rather than
+from our policy. Two further paths write `currentModel` without going through a
+traced decision: `applyProviderFallback` (I7's recovery path) and `pin` behind
+`/route off`. Each is a place the belief can move without the provider moving.
 
-**Detection rule.** In any trace from the window, find a `usage` record whose
-`engine_input.message_model` resolves to a different policy model than the
-`decision.to_model` of the most recent preceding `call` record. One such pair
-counts as an occurrence. Script it over `traces/*.jsonl`; do not eyeball.
+**Detection rule.** Over every window trace: for each `usage` record, resolve
+`engine_input.message_model` to a policy model name, and compare it with
+`decision.to_model` from the nearest preceding `call` record. Any mismatch is
+an occurrence. Scripted, not eyeballed.
 
 ---
 
-## I2 — Switches drop to zero while the model mix keeps changing
+## I2 — A provider failure corrupts a routing count
 
 **P = __**
 
-**Reason (draft).** Also already observed, in the second end-to-end run: the
-receipt printed `made 0` while the mix showed two models. The cause was a
-provider error sharing a trace record with a genuine switch, so the
-`provider_error` exclusion added after E6 hid the switch. Fixed in `e846200`
-by giving provider errors their own record, and re-verified end-to-end in
-`observations/G18-switch-count.md`.
+**Class.** A reported routing statistic (switches made, blocked, model mix) is
+wrong because a provider error was conflated with a routing decision, in either
+direction — under-count or over-count.
 
-Arguing for a non-trivial probability: the underlying driver is outside our
-control. E6 measured 429s on 4 of 11 requests and the G15 run saw 4 more, so a
-window of real runs will contain many provider errors. Any *new* place where an
-error and a decision are recorded together would reproduce the symptom, and
-sub-task routing (`subtask.ts`) adds exactly such a place. Arguing for a low
-probability: the invariant is now explicit and tested — provider errors carry
-`decision: null`.
+**Reason (draft).** The invariant is now explicit: provider errors get their
+own trace record with `decision: null`, verified end-to-end in
+`observations/G18-switch-count.md`. What keeps the probability off the floor is
+that the *driver* is outside our control and frequent: E6 measured 429s on 4 of
+11 requests, and the G15 run saw 4 more in one task. Any new code path that
+records an error and a decision together would reproduce the class, and
+`subtask.ts` (STEP C) introduces exactly such a path — a second place where
+decisions are written, at the sub-task boundary. The fallback path in I7 also
+changes the model without spending switch budget, which is a count that could
+drift the other way.
 
-**Detection rule.** For each run in the window, compare the receipt's
-`Switches: made N` against the number of distinct model transitions in that
-run's `usage` records. If transitions > 0 and N = 0, that is an occurrence.
-Also flag any trace record where `provider_error` is non-null **and**
-`decision.switched` is true — that combination is the defect itself and should
-never appear.
+**Detection rule.** Two parts, either sufficient.
+(a) Any window trace record where `provider_error` is non-null **and**
+`decision.switched` is true — the defect itself, which should be impossible.
+(b) For each window run, compare the receipt's `Switches: made N` against the
+number of distinct model transitions in that run's `usage` records; if
+transitions > 0 and N = 0, that is an occurrence.
 
 ---
 
-## I3 — Cache hit rate collapses with no change in switching
+## I5 — A reported cost figure is materially wrong
 
 **P = __**
 
-**Reason (draft).** This is the one admitted incident we have **not**
-reproduced. It rests on documentation (Prompt caching prices A, Pi extensions)
-plus our own rule `context_integrity.edit_request_prefix: false`, enforced by
-every hook in `src/index.ts` returning `undefined`.
+**Class.** A cost or savings number shown to a human (receipt, `/route`) is
+wrong about what actually happened, because the aggregation assumed cache
+warmth that the run did not have.
 
-Arguing for a very low probability: nothing in the plugin writes to the
-request, the rule is in `policy.yaml` and rendered into `POLICY.md`, and the
-sub-task path deliberately builds a *fresh* context instead of editing the
-current one. Arguing against zero: Phase 6's `subtask.ts` is the first code
-that composes a prompt at all, and a spec that embeds anything varying (a
-timestamp, a task id, a file list in nondeterministic order) would reproduce
-this inside the sub-task context. Note also that this incident is only visible
-on a model that caches at all — on nvidia the hit rate is 0% already (E1), so
-the symptom would be invisible there.
+**Reason (draft).** The mechanism is measured and not in doubt: the cache
+expires at ~300 s (E3 — held at +20 s, gone at +310 s), and the receipt infers
+warmth per call from `cache_read > 0`. Whether the class *occurs* depends on
+whether any run in the window has a gap longer than the TTL, which is a
+property of the task rather than the router. Arguing up: SWE-rebench tasks run
+test suites, Harbor adds container work between calls, and a single long gap in
+a single run is enough to trip the rule. Arguing down: `--ak max_turns` caps
+task length, our local runs were 1–8 s between calls, and the class is only
+*visible* on a model that caches at all — `cache_observed: true` currently
+holds for the cheap tier only, so a run that stays on strong cannot trip it.
 
-**Detection rule.** Restricted to models with `cache_observed: true` in
-`policy.yaml` (currently only `cheap`). An occurrence is a run where, across
-calls with the same model and no intervening switch, `reported_usage.cache_read`
-is 0 on a call whose `estimate.prefix_tokens` exceeded 1,024 and whose
-`estimate.cache_warm` was true. In words: the estimator believed the cache was
-warm and the provider disagreed, with no switch to explain it.
+This class is also the one where the router is *correct* and the reporting is
+wrong, so FAILURES.md should record any occurrence as a reporting failure, not
+a routing failure.
+
+**Detection rule.** Restricted to calls on models with `cache_observed: true`.
+An occurrence is a window run containing at least one trace record where
+`estimate.cold_cache_reason == "idle_exceeds_ttl"` **and**
+`estimate.seconds_since_last_call > estimate.cache_ttl_s`, **and** whose
+receipt prints a non-zero `ESTIMATED difference: saved`. In words: the run
+demonstrably paid a cold re-warm and the summary still claimed a saving
+without accounting for it. Report the count of such runs and, separately, how
+many TTL-exceeding gaps occurred overall.
 
 ---
 
-## I5 — Warm sessions go cold while waiting for CI
+## I6 — A signal is mislabelled or silently never fires
 
 **P = __**
 
-**Reason (draft).** The mechanism is measured: E3 showed a cached prefix held
-at +20 s and gone at +310 s, so the TTL is ~300 s. Whether it *occurs* in the
-window depends only on whether any task has a gap longer than that, which is a
-property of the task, not the router.
+**Class.** A step-up or step-down is attributed to the wrong signal, or a
+declared signal never fires because its extractor cannot see the evidence.
 
-Arguing for a high probability: SWE-rebench tasks run test suites, and the
-Harbor runs add container work between calls. Arguing for a lower one: the
-observed local runs were fast — the E7 run's calls were 1-8 s apart, nowhere
-near the TTL — and `--ak max_turns` caps how long a Harbor task runs. This
-prediction is really a question about task shape, so it should probably carry
-the highest P of the five.
+**Reason (draft).** The highest of the five, on the plain argument that **only
+one of six signals has been observed working**. `failing_test_runs_in_a_row` is
+verified after the fix in `e846200`; `same_file_edits`,
+`turns_without_progress`, `invalid_tool_call` and `broken_output_format` have
+never been seen firing against live Pi output (KNOWN_GAPS G15). Two of those
+rest on guesses of the same kind that already failed once:
+`invalid_tool_call` matches phrases like "invalid argument" in result text, and
+nothing has ever matched it. The failure is silent by construction — a signal
+that never fires looks exactly like a condition that never occurred — which is
+why the class deserves a higher number than the fixed instance would suggest.
+The mitigation that lowers it: an unreadable command now refuses to classify
+and logs, converting a future silent failure into a visible one.
 
-Note this incident is a *correct* router behaviour with a surprising cost
-signature, not a defect. If it occurs, FAILURES.md should record it as
-"occurred, not a plugin failure".
-
-**Detection rule.** An occurrence is any trace record in the window with
-`estimate.cold_cache_reason == "idle_exceeds_ttl"` and
-`estimate.seconds_since_last_call > estimate.cache_ttl_s`. Count runs, not
-records. Separately report how many of those were followed by a switch, since
-that is the behaviour the incident is about.
+**Detection rule.** Either of:
+(a) a window run containing two or more failing test runs (visible in tool
+results) where `engine_input.signals.failingTestRunsInARow` never exceeds 0;
+(b) a window step-up whose `rule_fired` names a signal unsupported by that
+run's own counters — for example `step_up:failed_commands_in_a_row` on a run
+where no `bash` tool call returned an error.
+Also report, without scoring, which of the six signals were observed firing at
+all during the window; a signal still at zero after the final runs is reported
+as unverified in KNOWN_GAPS rather than as a pass.
 
 ---
 
-## I6 — The router steps up for the wrong reason
+## I7 — The router fails to leave a failing model
 
 **P = __**
 
-**Reason (draft).** Observed and fixed tonight (`e846200`,
-`observations/G15-signal-test.md`): the command text was read from
-`event.args.command` on `tool_execution_end`, which does not carry it, so
-`TEST_HINT` never matched and every test failure was filed as
-`failed_commands_in_a_row`. The fix captures arguments at
-`tool_execution_start` and refuses to classify when the text is unreadable.
+**Class.** A run suffers repeated provider errors on one model and the router
+neither falls back nor stops, because its own error accounting does not reach
+the threshold in `policy.yaml`.
 
-Arguing for a non-trivial probability: only *one* of six signals has now been
-seen firing correctly against live Pi output. `same_file_edits`,
-`turns_without_progress`, `invalid_tool_call` and `broken_output_format` remain
-unobserved (KNOWN_GAPS G15), and `invalid_tool_call` still depends on matching
-phrases like "invalid argument" in result text — a guess about wording that has
-never matched anything real. The failure mode is silent: a signal that never
-fires looks identical to a signal whose condition never occurred. Arguing for a
-lower probability: the misclassification specifically is fixed and verified,
-and the "refuse to classify" guard converts a future silent failure into a
-logged one.
+**Reason (draft).** Fixed and regression-tested in `e846200`: only a call that
+produced tokens now clears the consecutive-error tally. The reason the number
+is not near zero is the environment. Shared-pool 429s are routine here (E6: 4
+of 11; G15: 4 in one task), the mid tier was 429ing on 8 of ~10 attempts the
+evening before the interim, and the fallback path has **never been observed
+completing successfully** — in the one run where it fired, the target was
+itself unavailable. So the recovery branch is essentially untested in
+production conditions, and `fallbackModel` returns `null` when the failing
+model is already the top tier, which is precisely the configuration a Best run
+uses when it steps up.
 
-**Detection rule.** Two parts, both scriptable over window traces.
-(a) A step-up whose `rule_fired` names a signal that the run's own
-`engine_input.signals` counters do not support — for example
-`step_up:failed_commands_in_a_row` on a run where no `bash` tool call returned
-an error. (b) Any run containing at least two failing test runs (visible in
-tool results) where `engine_input.signals.failingTestRunsInARow` never exceeds
-0. Either counts.
+**Detection rule.** A window run where three or more consecutive
+`provider_error` records name the same model, `retry_count` never exceeds
+`provider_errors.max_retries`, and no `model_select` or decision record naming
+a different model follows. Separately report any run that ends with zero
+successful calls, which is the user-visible version of the same failure.
 
 ---
 
 ## Spares, not predicted unless promoted
 
-**I4 (effort change invalidates the cache).** Cannot occur while
-`effort.mode: never_change` holds, and `test/router.test.ts` asserts every
-decision records `effort: null`. If promoted, P should be near zero with the
-detection rule "any trace record with non-null `decision.effort`".
-
-**I7 (router sits on a dead model forever).** Observed in the G15 trace and
-fixed in `e846200`; a zero-token usage record no longer clears the
-consecutive-error tally. If promoted, detection rule: a run where
-`retry_count` never exceeds `provider_errors.max_retries` despite three or more
-consecutive `provider_error` records on the same model, and no `model_select`
-follows.
-
----
+- **S1 warm-return mispricing** (measured, E2/G20). If promoted, detection
+  rule: a window record with `blocked_by` containing
+  `warm_cache_below_breakeven` whose `wanted_model` appeared in an earlier
+  `usage` record of the same run within that model's TTL.
+- **S2 front-of-request edit** (documentation only). Detection rule: on a
+  `cache_observed: true` model, `cache_read == 0` on a call with
+  `estimate.cache_warm: true` and `prefix_tokens > 1024`, with no intervening
+  switch.
+- **S3 effort change** (documentation only). Cannot occur while
+  `effort.mode: never_change` holds; detection rule would be any trace record
+  with non-null `decision.effort`.
 
 ## Honest notes for the owner before filling in numbers
 
-1. **Three of five already happened** (I1, I2, I6) and are fixed. A prediction
-   that a *fixed* bug recurs is a different claim from a prediction that the
-   *class* recurs — decide which you are forecasting and say so, because the
-   Brier score depends on it.
-2. **I3 is the weakest evidenced** and the only one resting purely on
-   documentation. It is also the one most likely to be triggered by Phase 6
-   work (`subtask.ts`), which does not exist yet at the interim commit.
-3. **I5 is barely a router prediction** — it is a prediction about task shape.
-4. The window may be short on evidence: the free tier is 50 requests/day
-   (`limit_remaining` confirmed by `GET /api/v1/key`), Harbor extension loading
-   is still unproven (G10), and no held-out ids arrive until Friday. A small
-   number of runs makes every P hard to resolve, which argues for detection
-   rules that can fire on a single trace — as drafted above.
+1. **The numbers are about classes, not about the four bugs we fixed.** Those
+   four are listed above as earlier occurrences and are explicitly not scored.
+   Resist letting "we fixed it" drag every `P` towards zero: in each case the
+   fix closes one instance and the detection rule covers a family.
+2. **I6 should probably be the highest** and **I5 the most uncertain** — I5
+   depends on task shape, not on our code, and a short window of fast runs
+   could easily contain no TTL-exceeding gap at all.
+3. **The window may be thin.** Free tier is 50 requests/day, Harbor extension
+   loading is still unproven (G10), and held-out ids do not arrive until
+   Friday. Few runs means several rules may be unresolvable; the scoring note
+   above says such rows are excluded and declared, not silently dropped.
+4. **Three rules can fire on a single trace** (I1, I2, I7), which is
+   deliberate — with a small window, a rule needing many runs to resolve is a
+   rule that will not resolve.

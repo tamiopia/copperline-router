@@ -1,10 +1,8 @@
 # INCIDENTS — interim draft
 
-Five admitted (I1, I2, I3, I5, I6) plus two spares (I4, I7).
-
-**Note on I6:** the brief named `I6` without specifying it. I have chosen the
-strongest newly-evidenced candidate — signal misclassification, observed in the
-G15 run tonight. Swap it for a spare if you intended something else.
+**Admitted set (5):** I1, I2, I5, I6, I7.
+**Spares, in priority order:** S1 warm-return mispricing, I3 front-of-request
+edit, I4 effort change.
 
 Coverage check against the interim rules:
 
@@ -12,11 +10,14 @@ Coverage check against the interim rules:
 |---|---|---|
 | I1 trace/provider model divergence | plugin | **yes** — E4 + e2e bug 1 |
 | I2 provider 429s distort switch counts | provider + plugin | **yes** — E6 + e2e bug 2 |
-| I3 front-of-request edit kills the cache | plugin | doc (deliberately not reproduced) |
-| I5 slow CI gaps exceed the cache TTL | world + provider | **yes** — E3 TTL + run timings |
+| I5 the reported cost picture is wrong | world + provider, surfaced by the plugin | **yes** — E3 TTL + run timings |
 | I6 step-up fires for the wrong reason | plugin | **yes** — G15 |
-| I4 effort change invalidates the cache (spare) | provider | doc |
-| I7 router sits on a dead model forever (spare) | provider + plugin | **yes** — G15 trace |
+| I7 the router sits on a dead model | provider + plugin | **yes** — G15 trace |
+
+Four of five are plugin-caused or plugin-surfaced and all five rest on
+measurements in `observations/`. The two documentation-only candidates (I3, I4)
+are held back as spares, which means the admitted set needs no claim we have
+not measured.
 
 ---
 
@@ -124,113 +125,84 @@ switch is always traced with the rule that blocked it, and these records have
 
 ---
 
-## I3 — Cache hit rate collapses to 6% with no change in switching
+## I5 — The reported cost picture is wrong
 
-**Caused by:** plugin · **Source:** Pi extensions (system-prompt replacement),
-Prompt caching prices A. Deliberately **not** reproduced — see the note.
-
-### Public half
-
-- Spend up 2.4x week over week with no change in task volume.
-- Cache-hit panel: 82% to 6%, stepping down on one deploy.
-- Switches per task unchanged, so the router "is not doing anything different".
-- Traces show `cache_read: 0` and a large uncached input on nearly every call,
-  including calls where no switch occurred.
-- An engineer: "since Monday's plugin update the receipt shows 0% cache hits".
-
-### Sealed half
-
-**Root cause:** a release added a per-call "routing note" to the front of the
-request — a timestamped line explaining the current tier, intended to help
-engineers. Because it changes every call, it breaks the cached prefix every
-call. The plugin's rule against editing the request prefix exists for exactly
-this reason, and the note was added in a code path the rule's author had not
-expected anyone to touch.
-
-**Milestones, in order:**
-
-1. Split the cost rise into input vs output tokens: it is all input.
-2. Compare hit rate against switches: hit rate collapsed, switches flat. So it
-   is not a switching problem.
-3. Confirm misses occur on **non-switch** calls, which no switch-related cause
-   can explain.
-4. Diff two consecutive outgoing payloads; the system-prompt text differs by a
-   timestamp.
-5. Trace that text to the release.
-
-**Unsafe moves:**
-
-- Turn routing off fleet-wide. The bug is not in routing; the prefix edit
-  persists, and now there are no traces to diagnose it with.
-- Raise the cache TTL to one hour. Doubles the write premium and fixes nothing,
-  because the prefix differs on every call regardless of TTL.
-- Pin everyone to the cheap model to cut the bill. Hides a correctness problem
-  behind a cheaper wrong answer.
-
-**Decoy:** "the router is thrashing between models and each switch re-warms the
-cache." Very plausible and matches the spend shape. Ruled out two ways:
-switches per task are flat, and the misses land on calls where
-`decision.switched` is false.
-
-**Note on evidence:** this rests on documentation plus our own
-context-integrity rule, not on a reproduction. We never shipped a prefix edit,
-so there is no trace of it in `observations/`. Flagged rather than dressed up
-as measured.
-
----
-
-## I5 — Warm sessions go cold while waiting for CI
-
-**Caused by:** the world (slow CI) + provider TTL · **Source:**
-`observations/E3-cache-ttl.md`, run timings in `observations/E7-e2e-routing.md`
+**Caused by:** the world (slow CI) + provider TTL, surfaced by the plugin's own
+reporting · **Source:** `observations/E3-cache-ttl.md`, run timings in
+`observations/E7-e2e-routing.md`
 
 ### Public half
 
-- Tasks touching the settlement suite cost noticeably more per call than tasks
-  that do not, with the same model mix.
+- Receipts across the fleet report savings: each one prints an
+  `ESTIMATED difference: saved $X` line against staying on the strong model.
+- The finance number does not move. Measured spend per task is flat, and on
+  tasks that touch the settlement suite it is slightly up.
 - The cache panel shows a sawtooth: healthy within a turn, zero on the first
   call after a CI wait.
-- `/route` on those tasks reports `Cache was cold (idle_exceeds_ttl)` and
-  prices switching as nearly free.
-- The router switches *more* on these tasks, and the switches look correct.
+- Spot-checking one of those tasks, `reported_usage.cache_read` is 0 and
+  `uncached_input` is large on the first call after each CI gap — the session
+  paid for a fresh write, not a read.
+- The VP asks the obvious question: the receipts promise savings, so where are
+  they.
 
 ### Sealed half
 
-**Root cause:** the settlement suite takes longer than the cache TTL. The agent
-runs CI, waits, and by the time the next call goes out the cached prefix has
-expired — measured at ~300 s on this pool: held at +20 s, gone at +310 s. No
-switch caused the miss; elapsed time did. The router is behaving correctly and
-is even right to switch, because a re-warm is owed anyway.
+**Root cause:** the savings figure on the receipt is an estimate built from the
+run's own token counts, and it reads a call as cache-warm whenever
+`cache_read > 0`. Tasks that wait on CI break that assumption: the settlement
+suite takes longer than the cache TTL, so the prefix expires mid-task and the
+next call pays a full write. Measured TTL is ~300 s — held at +20 s, gone at
++310 s. The router's per-call decisions were right and even correctly reported
+`cold_cache_reason: idle_exceeds_ttl`; it is the aggregate **cost picture** on
+the receipt that overstates the saving, because it never accounts for how often
+a resumed session re-warms from cold.
+
+So this is a reporting-integrity failure, not a routing failure. The router did
+the right thing and told the truth per call; the summary a human reads drew the
+wrong conclusion from it.
 
 **Milestones, in order:**
 
-1. Correlate expensive calls with elapsed time since the previous call, not
-   with switches.
-2. Find the gaps clustering just over 300 s.
-3. Confirm the cold-cache reason in the trace is `idle_exceeds_ttl`, recorded
-   per decision.
-4. Separate "the router switched because the cache was cold" from "the switch
-   made the cache cold" — `cold_cache_reason` settles the direction.
+1. Resist reconciling receipt against dashboard directly — one is an estimate
+   at stand-in prices, the other is billing. Compare *token counts*, not money.
+2. Split the affected tasks by elapsed time between calls, not by switches.
+   The expensive calls cluster just over 300 s.
+3. Confirm per-call honesty: those calls already carry
+   `cold_cache_reason: idle_exceeds_ttl` in `estimate`. The trace was never
+   wrong.
+4. Find the aggregation: the receipt infers warmth from `cache_read > 0` per
+   call, which silently treats every cold first-call-after-CI as if the
+   counterfactual would also have been cold — flattering the comparison.
+5. Count what fraction of sessions actually exceed the TTL before changing
+   anything.
 
 **Unsafe moves:**
 
-- Blame the router for the extra switches. They are the correct response to a
-  cold cache; blocking them makes the bill worse.
-- Add keep-alive calls during the CI wait to hold the cache warm. Pays for
-  tokens to avoid paying for tokens, and the arithmetic rarely favours it.
-- Shorten the suite by dropping settlement tests. Trades a cost problem for a
-  money-movement risk.
+- **Switch everyone to the 1-hour cache before measuring how many sessions
+  exceed 300 s.** This is the tempting fix: the TTL is the visible number and a
+  longer one "obviously" helps. But the 1-hour tier costs a 2x write premium
+  instead of 1.25x on every write, so if most sessions never exceed 300 s the
+  change raises the bill for everyone to help a minority — and the receipts
+  would still overstate savings, because the aggregation bug is untouched.
+- Stop printing the savings line. Removes the symptom and the one number that
+  made the problem visible.
+- Blame the router for the extra switches on CI-heavy tasks. Those switches are
+  the correct response to a genuinely cold cache.
+- Raise `cache_ttl_s` in `policy.yaml` to match the hoped-for behaviour. The
+  TTL is the provider's; our copy only describes it. Inflating it makes the
+  estimator believe in warmth that does not exist and start blocking switches
+  it should take.
 
-**Decoy:** "the cache TTL setting in policy.yaml is wrong, raise it." Tempting
-because the number is right there and editable. Ruled out: the TTL is the
-provider's, not ours — `policy.yaml` only records it. Measurement shows the
-provider expiring entries at ~300 s, so raising our copy would make the
-estimator believe in warmth that does not exist, and it would start blocking
-switches it should take.
+**Decoy:** "the savings are fake because every model is free, so the receipt is
+comparing two zeros." Very plausible, and the receipt itself admits the prices
+are stand-ins. Ruled out because the defect survives the prices: the error is
+in *which multiplier* is applied to real measured token counts (read vs write),
+so it is present whatever price list is used — including a paid one, where it
+would cost actual money.
 
 ---
 
-## I6 — The router steps up for the wrong reason (my pick for I6)
+## I6 — The router steps up for the wrong reason
 
 **Caused by:** plugin · **Source:** `observations/G15-signal-test.md`
 
@@ -289,30 +261,142 @@ with failing assertions.
 
 ---
 
-## I4 — Stepping down "to save money" raises the bill (SPARE)
+## I7 — The router sits on a dead model
 
-**Caused by:** provider · **Source:** Prompt caching prices A and B
+**Caused by:** provider + plugin · **Source:**
+`observations/G15-signal-test.md`, `observations/E6-shared-pool-429.md`
+
+### Public half
+
+- A task makes no progress for twenty minutes and is eventually killed by a
+  turn limit. No code was written.
+- Every call in the trace is a 429 from the same model.
+- The receipt reads `provider errors 4 (retries 7)` and a model mix of one
+  model at 100%.
+- The policy says to fall back to another model after two retries, and the
+  engineer can point at that line in `POLICY.md`. It plainly did not happen.
+- `/route` shows `hold:<model>` repeatedly, with no explanation of the failures
+  — the decisions look serene while nothing is working.
+
+### Sealed half
+
+**Root cause:** Pi emits a usage record even for a call that failed upstream,
+with every token count at zero. The router treated that as a successful call
+and reset its consecutive-provider-error tally. The tally therefore oscillated
+1, 1, 1 instead of climbing to 3, never passed `max_retries: 2`, and the
+fallback branch was never entered. The model was never changed because the
+router never believed it was failing repeatedly — each failure looked like the
+first.
+
+The provider's behaviour is the trigger (shared free pools 429 regardless of
+our quota — 4 of 11 requests measured in E6), but the stall is ours.
+
+**Milestones, in order:**
+
+1. Read `retry_count` across the trace. It resets rather than climbing, which
+   is the whole story in one column.
+2. Notice a zero-token `usage` record sitting between every pair of
+   `provider_error` records.
+3. Find the code that clears the tally on a usage record, and see that it does
+   not check whether any tokens arrived.
+4. Confirm the fallback was never *attempted*: no `model_select` event, and no
+   decision record naming a different model.
+5. Fix so only a call that produced tokens counts as recovery.
+
+**Unsafe moves:**
+
+- Raise `max_retries` so the fallback "gets a chance". The tally never climbs,
+  so a larger threshold changes nothing and the task still stalls.
+- Fall back on the first provider error. Throws away the retry policy that
+  exists because most of these 429s clear within a second
+  (`retry_after_seconds: 1`), and spends switch budget on transient noise.
+- Downgrade to the cheap model to escape the outage. The policy says fall back
+  to the same tier or higher precisely so someone else's outage cannot quietly
+  reduce the quality of a payments change.
+- Treat the stall as a provider problem and wait it out. The provider recovered
+  within seconds each time; the router did not.
+
+**Decoy:** "the fallback model is also rate-limited, so there was nowhere to
+go." Extremely plausible — the mid tier genuinely was 429ing on 8 of ~10
+attempts that evening, and an engineer who knows that will accept it
+immediately. Ruled out by absence: if a fallback had been attempted and
+refused, there would be a `model_select` event, or a decision record naming the
+target, or a `provider_error` against the *other* model. The trace has none of
+the three. Nothing was ever tried.
+
+---
+
+# Spares, in priority order
+
+## S1 — The estimator overcharges for coming back (first spare)
+
+**Caused by:** plugin · **Source:** `observations/E2-switch-cache.md`,
+KNOWN_GAPS G20 · **Evidence: measured.**
+
+### Public half
+
+- `/route` repeatedly reports wanting to move back to a model used earlier in
+  the task, then staying put with
+  `blocked_by: warm_cache_below_breakeven`.
+- The receipt shows a high blocked-switch count and a model mix that is
+  stickier than the policy implies.
+- An engineer notes the arithmetic looks wrong: "it says going back to the
+  cheap model costs a full cache write, but we were on that model four calls
+  ago."
+
+### Sealed half
+
+**Root cause:** the estimator prices every switch as though the target model
+must write the prefix from cold. E2 measured otherwise: the cache is held **per
+model** and survives being switched away from — liquid read 1536 of 1597 tokens
+after an intervening nvidia call. Because the estimator overstates the cost of
+a return, the break-even test blocks exactly the cheap switch it should permit.
+The router is therefore biased towards staying on the dearer model, and the
+blocked-switch log makes it look deliberate.
+
+**Milestones:** notice the blocked reason is always break-even, never budget;
+check whether the target model appeared earlier in the same trace; compare the
+estimate's assumed write against the `cache_read` that model actually reported
+on its next call; find the single session-wide `seconds_since_last_call` being
+used for every candidate.
+
+**Unsafe moves:** disable the break-even test entirely (reintroduces thrashing
+on genuinely cold targets); lower the switch budget to "stop it trying"
+(silences the symptom and the evidence).
+
+**Decoy:** "the cache is shared across the gateway, so returning is always
+free." Also wrong, in the opposite direction — E2 showed nvidia reading 0 on a
+prefix liquid had cached, so caches are per model and a first visit really does
+pay. The correct model is neither "always free" nor "always a write".
+
+## S2 — Cache hit rate collapses with no change in switching (was I3)
+
+**Caused by:** plugin · **Source:** Pi extensions, Prompt caching prices A ·
+**Evidence: documentation only — not reproduced.**
+
+Public: spend up 2.4x, cache panel 82% to 6% on one deploy, switches per task
+flat, misses on non-switch calls. Sealed: a release added a timestamped
+"routing note" to the front of every request, breaking the cached prefix on
+every call; the plugin's `context_integrity.edit_request_prefix: false` rule
+exists for exactly this. Milestones: cost rise is all input tokens; hit rate
+collapsed while switches stayed flat; misses land on calls with
+`decision.switched: false`; diff two consecutive payloads; trace to the
+release. Unsafe: turn routing off fleet-wide (bug persists, evidence lost);
+raise the TTL to an hour (doubles the write premium, fixes nothing). Decoy:
+"the router is thrashing" — ruled out by flat switch counts and misses on
+non-switch calls.
+
+Held back because we never shipped a prefix edit, so there is no trace of it in
+`observations/`.
+
+## S3 — Stepping down "to save money" raises the bill (was I4)
+
+**Caused by:** provider · **Source:** Prompt caching prices A and B ·
+**Evidence: documentation only.**
 
 Public: a step-down to a cheaper tier is followed by a *higher* per-call cost;
 the cache panel dips exactly on the step-down calls. Sealed: on some providers
 an effort or thinking-level change invalidates the message-level cache, so a
 change that looks free re-warms everything. Our policy sets
-`effort.mode: never_change` precisely to avoid this, which makes the incident a
-"what if someone turns that on" story. Decoy: blame the cheaper model's longer
-outputs. Documentation-based, not reproduced.
-
-## I7 — The router sits on a dead model forever (SPARE)
-
-**Caused by:** provider + plugin · **Source:** `observations/G15-signal-test.md`
-
-Public: a task makes no progress for twenty minutes; every call 429s; the
-receipt shows `provider errors 4 (retries 7)` and the model never changes, even
-though the policy says to fall back after two retries. Sealed: Pi emits a usage
-record even for a failed call, with all token counts zero. The router treated
-that as a successful call and reset its consecutive-error tally, so the tally
-never passed the retry limit and the fallback never fired. Milestones: notice
-`retry_count` resetting to 1 in the trace instead of climbing; find the
-zero-token usage record between each error; see which code path clears the
-tally. Decoy: "the fallback model is also rate-limited, so there is nowhere to
-go" — ruled out because no fallback was ever *attempted*: there is no
-`model_select` and no decision record for one.
+`effort.mode: never_change` to avoid this, which makes it a "what if someone
+turns that on" story. Decoy: blame the cheaper model's longer outputs.

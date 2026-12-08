@@ -34,37 +34,41 @@ FOR EACH REJECTION
 
 | Incident | Submitted? | Admitted? | Notes |
 |---|---|---|---|
-| I1 receipt names a model the bill does not | pending | pending | |
-| I2 switches drop to zero | pending | pending | |
-| I3 cache hit rate collapses | pending | pending | weakest evidence: doc-based, not reproduced |
-| I5 warm sessions go cold on CI | pending | pending | correct behaviour, surprising cost — check the tool accepts a non-defect |
-| I6 step-up for the wrong reason | pending | pending | my pick for I6; confirm this is what you wanted |
-| I4 effort change invalidates cache (spare) | not submitted | — | hold back unless one above is rejected |
-| I7 dead model forever (spare) | not submitted | — | hold back; strongest spare, has first-hand evidence |
+| I1 receipt names a model the bill does not | pending | pending | observed |
+| I2 switches drop to zero | pending | pending | observed |
+| I5 the reported cost picture is wrong | pending | pending | observed mechanism; reporting-integrity failure, not a routing failure |
+| I6 step-up for the wrong reason | pending | pending | observed |
+| I7 router sits on a dead model | pending | pending | observed; decisive evidence is an absence |
+| S1 warm-return mispricing (spare 1) | not submitted | - | **measured** (E2/G20); use first if one above is rejected |
+| S2 front-of-request edit (spare 2) | not submitted | - | documentation only |
+| S3 effort change (spare 3) | not submitted | - | documentation only |
+
+All five admitted incidents rest on measurements in `observations/`, so the
+admitted set needs no claim we have not made ourselves. The first spare is also
+measured; only the second and third are documentation-based.
 
 ## Things to watch for in Import & check
 
-Anticipated, not observed — the tool has not been run yet, so these are places
-I would expect friction rather than known failures:
+Anticipated, not observed -- the tool has not been run yet.
 
-1. **I5 is not a defect.** The router behaves correctly; the incident is that
-   the cost signature surprises people. If the format expects a root cause that
-   is somebody's mistake, I5 may need rewording toward "the plugin's cost
-   estimate is right and the dashboard reading is wrong", or swapping for I7.
-2. **I3 has no first-hand evidence.** If admission requires a cited observation
-   per mechanism, I3 can cite only documentation plus our own policy rule. I7
-   is the natural swap, since it has a real trace behind it.
-3. **I1 and I2 are both "the router lied about itself"**, and a checker looking
-   for distinct root causes might read them as one family. They are genuinely
-   different — one is state divergence, the other is a counting filter — but
-   that difference may need stating in the sealed half rather than implied.
-4. **Decoys must be ruled out by evidence available in the public half.** Each
-   drafted decoy is ruled out by a trace field; confirm the public half
-   actually mentions that field existing, or the decoy is unfalsifiable from
-   the information given.
-5. Incident count vs scenario count: the brief for this repo talks about
-   scenarios, the authoring tool may use different vocabulary. Map the names
-   before submitting rather than during.
+1. **I5 root cause is not a mistake by a person.** The router is correct and
+   the summary is wrong, so if the format expects a culprit, frame it as "the
+   receipt aggregation applies the wrong cache multiplier", which is a defect
+   in our code and should satisfy it.
+2. **I7 decoy is ruled out by an absence.** If admission requires the public
+   half to contain enough to falsify the decoy, check the public half mentions
+   `/route` showing serene `hold:` decisions -- that is what makes "nothing was
+   attempted" discoverable.
+3. **I1 and I2 are both "the router misreported itself"**, and a checker
+   looking for distinct root causes might read them as one family. They differ
+   -- state divergence vs a counting filter -- but that may need stating in the
+   sealed half rather than implied.
+4. **I1, I2, I6 and I7 all surfaced across two runs.** If admission prefers
+   independent incidents, be ready to say why they are independent: different
+   root cause in a different file each time, and fixing any one would not have
+   prevented the others.
+5. Vocabulary: this repo says "incident", the authoring tool may say
+   "scenario". Map the names before submitting, not during.
 
 ## After admission
 
