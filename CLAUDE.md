@@ -59,7 +59,11 @@ Hand-computed cost check cases live **outside this repo** (owner's private folde
 
 - Pi extensions are TypeScript loaded via jiti (no build step). Quick test: `pi -e ./src/index.ts`. Auto-discovery: `~/.pi/agent/extensions/` (global) or `.pi/extensions/` (project, after trust).
 - Relevant API (verify against docs before use): `pi.setModel(model)`, event `model_select` (`event.model`, `event.previousModel`, `event.source`), `session_start` (read `ctx.model`), `before_provider_request` (debugging only for us), compaction events `session_before_compact` / `session_compact` (reason: manual | threshold | overflow), `thinking_level_select`, `pi.appendUsage(record)`.
-- Unknown until tested: whether `pi.setModel` during an agent run applies at the next LLM call; which hook exposes provider-reported usage per call. Record findings in `observations/` and DESIGN.md.
+- ~~Unknown until tested~~ — both answered on 2026-12-08, Pi 1.8.0:
+  - **`pi.setModel` mid-run DOES apply at the next LLM call** (E4, confirmed twice at two switch points). It does **not** affect the call in flight: `before_provider_request` fires after the payload is built, so a decision made at call N lands on call N+1. Returns `false` when the provider has no credentials. `observations/E4-setmodel.md`.
+  - **Per-call provider usage comes from `message_end`** on assistant messages, already normalised across providers as `{input, output, cacheRead, cacheWrite, reasoning, totalTokens, cost:{…, totalFromProvider}}`. Prefer these over the provider-specific field names below. `cost.totalFromProvider` tells a provider-supplied cost from a locally computed one — use it to keep real figures separable from estimates.
+  - **`after_provider_response`** gives `status` and headers, and fires for 4xx/5xx **and retried attempts**, so it is the source for `provider_error` and `retry_count`.
+- Still unknown: how `setModel` interacts with compaction, sub-agents, and a switch requested mid-stream. Record findings in `observations/` and DESIGN.md.
 - Cache fields to log: Anthropic `cache_read_input_tokens`, `cache_creation_input_tokens`, `input_tokens`; OpenAI/OpenRouter `prompt_tokens_details.cached_tokens`, `cache_write_tokens`.
 - Anthropic default cache TTL is 5 min measured from the **start** of the request that read/wrote it; OpenAI GPT-5.6+ default 30 min. Store TTL per provider in policy.yaml, not in code.
 
@@ -72,11 +76,31 @@ Hand-computed cost check cases live **outside this repo** (owner's private folde
   "rule_fired": "", "decision": {"from_model":"","to_model":"","effort":"","switched":false},
   "estimate": {"prefix_tokens":0,"seconds_since_last_call":0,"cache_ttl_s":0,"cache_warm":true,"stay_cost":0,"switch_cost":0,"unit":"token-equivalents@<model>"},
   "reported_usage": {"cache_read":0,"cache_write":0,"uncached_input":0,"output":0,"cost_usd":null},
+  "provider_error": null,
+  "retry_count": 0,
   "task_outcome": null
 }
 ```
 
 `task_outcome` is filled after the run by a script from Harbor's result, never by hand.
+
+`provider_error` is `null` on a clean call, otherwise the provider's own failure
+as reported, not our paraphrase:
+`{"code":429,"provider_name":"","provider_error_code":"","limit_source":"","retry_after_s":null}`.
+`retry_count` is how many retries this one decision needed (0 = first attempt
+worked).
+
+Both exist to keep a **provider failure** distinct from a **router decision**.
+Free models are served from upstream shared pools and return 429 regardless of
+our own quota (measured: 4 of 11 requests on 2026-12-08, see
+`observations/E6-shared-pool-429.md`). Without these two fields a retry on a
+different model looks identical to a routing switch, and FAILURES.md would
+credit the router with failures it did not cause. Rules that follow from this:
+
+- A retry caused by `provider_error` is **not** a switch: `decision.switched`
+  stays `false` unless the policy actually chose a different model.
+- Any count of switches, and any cost attributed to switching, must exclude
+  records where `provider_error` is non-null.
 
 ## Definition of done (per change)
 
