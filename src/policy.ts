@@ -89,6 +89,14 @@ export interface Policy {
 		breakeven_applies_to: string;
 	};
 	floors_enforcement: { mandatory_bypasses_switch_gating: boolean };
+	limits: {
+		/** Enforced: blocks non-mandatory upgrades once estimated spend passes it. */
+		cost_ceiling_usd_per_task: number;
+		cost_ceiling_basis: string;
+		/** Measured and reported, deliberately NOT enforced. */
+		latency_target_ms_per_call: number;
+		latency_target_enforced: boolean;
+	};
 	effort: { mode: string };
 	context_integrity: {
 		edit_request_prefix: boolean;
@@ -183,6 +191,9 @@ export function loadPolicyFromString(src: string): Policy {
 	must(root.provider_errors as YamlValue, "provider_errors");
 	must(root.engines as YamlValue, "engines");
 	must(root.floors_enforcement as YamlValue, "floors_enforcement");
+	const limits = asRecord(must(root.limits as YamlValue, "limits"), "limits");
+	must(limits.cost_ceiling_usd_per_task, "limits.cost_ceiling_usd_per_task");
+	must(limits.latency_target_ms_per_call, "limits.latency_target_ms_per_call");
 
 	const engines = asRecord(root.engines as YamlValue, "engines");
 	const active = String(must(engines.active, "engines.active"));
@@ -230,6 +241,8 @@ export const POLICY_KEYS_READ_BY_CODE: string[] = [
 	"switching.expected_output_tokens_per_call",
 	"switching.cold_cache_triggers",
 	"switching.log_blocked_switches",
+	"limits.cost_ceiling_usd_per_task",
+	"limits.latency_target_ms_per_call",
 	"effort.mode",
 	"context_integrity.edit_request_prefix",
 	"provider_errors.max_retries",
@@ -315,6 +328,8 @@ export interface StepSignals {
 
 export interface SwitchContext {
 	cacheWarm: boolean;
+	/** Estimated spend on this task so far, in stand-in-price dollars. */
+	estimatedSpendUsd?: number;
 	expectedRemainingCalls: number;
 	breakEvenCalls: number;
 	switchesSoFar: number;
@@ -421,6 +436,16 @@ export function applyPolicy(
 	// from floors_enforcement.mandatory_bypasses_switch_gating, not assumed here.
 	const floorsBypass = policy.floors_enforcement?.mandatory_bypasses_switch_gating === true;
 	if (!(mandatory && floorsBypass)) {
+		// Cost ceiling. Only upgrades are refused: blocking a DOWNGRADE when the
+		// budget is tight would be backwards, since a downgrade is how spending
+		// slows. Floors are exempt because they are mandatory and skip this
+		// block entirely.
+		const ceiling = policy.limits?.cost_ceiling_usd_per_task;
+		const spend = sw.estimatedSpendUsd ?? 0;
+		const isUpgrade = tierIndex(policy, target.tier) > currentIdx;
+		if (isUpgrade && typeof ceiling === "number" && ceiling > 0 && spend >= ceiling) {
+			return blocked(from, current.name, target.name, `cost_ceiling_exceeded:spend=${spend.toFixed(6)}>=ceiling=${ceiling}`, rule);
+		}
 		if (sw.switchesSoFar >= policy.switching.max_switches_per_task) {
 			return blocked(from, current.name, target.name, `switch_budget_exhausted:${sw.switchesSoFar}/${policy.switching.max_switches_per_task}`, rule);
 		}

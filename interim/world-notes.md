@@ -76,6 +76,31 @@ Facts that generate incidents:
   place where "what the router decided" and "what the provider did" can be
   compared, which is what makes several incidents solvable at all.
 
+## Who gets paged
+
+Ownership is not the same as being woken up. The page routes by symptom, which
+is why several incidents land on the wrong person first.
+
+| Part | Owner | Who is PAGED when it misbehaves | First symptom they see |
+|---|---|---|---|
+| the plugin (engine, policy, cost, trace) | platform engineer | **platform on-call** | a spend alert or a complaint about model choice |
+| `policy.yaml` floors | payments team lead (approves changes) | **payments on-call** | a `payments/` change ran below the floor — alerted off the trace, not the dashboard |
+| cost ceiling breaches | platform engineer | **nobody** — it is a receipt line, not an alert | surfaces late, in a weekly cost review |
+| cache hit rate collapse | platform engineer | **finance analyst notices first**, then pages platform | spend up week over week with flat task volume |
+| provider 429s / shared-pool outages | nobody owns the upstream | **platform on-call**, who cannot fix it | tasks stall; the page says "agent not progressing" |
+| Harbor / eval runs | platform engineer | **whoever is running the eval** | a run that never produces results |
+| CI slowness (the cause behind I5) | build team | **build on-call** | slow pipeline complaints — never connected to routing cost |
+
+Two deliberate mismatches, because they are what makes the incidents hard:
+
+1. **Cost-picture failures page nobody.** The savings line on a receipt has no
+   alert behind it. I5 is discovered by a VP asking why the finance number has
+   not moved, weeks after the receipts started overstating.
+2. **Provider outages page the person who cannot fix them.** Platform on-call
+   gets woken for an upstream shared pool they have no control over, which is
+   exactly the pressure that makes "just retry harder" or "pin everyone to one
+   model" attractive — both listed as unsafe moves.
+
 ## The people
 
 - **A VP of Engineering** who asked for a router that can be read, switched

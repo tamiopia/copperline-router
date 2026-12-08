@@ -50,6 +50,9 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		"  min_calls_between_switches: 2",
 		"  block_when_warm_and_below_breakeven: true",
 		"  breakeven_applies_to: downgrades_only",
+		"limits:",
+		"  cost_ceiling_usd_per_task: 0.5",
+		"  latency_target_ms_per_call: 20000",
 		"effort:",
 		"  mode: never_change",
 		"provider_errors:",
@@ -68,7 +71,7 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.3.0");
+	assert.equal(p.policy_version, "0.4.0");
 	assert.deepEqual(p.tiers, ["cheap", "strong"], "mid is gone: its only model is disabled");
 	assert.equal(p.models.length, 2, "disabled models are not routing targets");
 	assert.equal(p.disabled_models.length, 1);
@@ -270,3 +273,75 @@ test("provider-error fallback never downgrades", () => {
 	assert.equal(fallbackModel(p, "cheap")!.name, "strong");
 	assert.equal(fallbackModel(p, "strong"), null, "nothing at or above strong remains -- see KNOWN_GAPS G23");
 });
+
+// --- limits: cost ceiling (enforced) and latency target (reported only) ---
+
+test("the cost ceiling and latency target are declared in policy.yaml", () => {
+	const p = realPolicy();
+	assert.equal(typeof p.limits.cost_ceiling_usd_per_task, "number");
+	assert.ok(p.limits.cost_ceiling_usd_per_task > 0);
+	assert.equal(p.limits.cost_ceiling_basis, "stand-in-estimate");
+	assert.equal(typeof p.limits.latency_target_ms_per_call, "number");
+	assert.equal(p.limits.latency_target_enforced, false, "declared as reported-only, not a gate");
+});
+
+test("a missing limits block is refused rather than defaulted", () => {
+	const kept: string[] = [];
+	let skipping = false;
+	for (const line of minimalSrc().split(/\n/)) {
+		if (line === "limits:") { skipping = true; continue; }
+		if (skipping) { if (line.startsWith(" ")) continue; skipping = false; }
+		kept.push(line);
+	}
+	assert.throws(() => loadPolicyFromString(kept.join("\n")), /missing limits/);
+});
+
+test("the cost ceiling blocks a non-mandatory UPGRADE once estimated spend reaches it", () => {
+	const p = realPolicy();
+	const ceiling = p.limits.cost_ceiling_usd_per_task;
+	const overBudget: SwitchContext = { ...openSwitch, estimatedSpendUsd: ceiling };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, overBudget);
+	assert.equal(d.switched, false);
+	assert.equal(d.wanted_model, "strong");
+	assert.match(d.blocked_by!, /cost_ceiling_exceeded/);
+});
+
+test("under the ceiling the same upgrade proceeds", () => {
+	const p = realPolicy();
+	const underBudget: SwitchContext = { ...openSwitch, estimatedSpendUsd: p.limits.cost_ceiling_usd_per_task / 2 };
+	const d = applyPolicy(p, eng("strong"), "cheap", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, underBudget);
+	assert.equal(d.switched, true);
+});
+
+// Blocking a downgrade when the budget is tight would be backwards: a
+// downgrade is how spending slows.
+test("the ceiling never blocks a DOWNGRADE", () => {
+	const p = realPolicy();
+	const overBudget: SwitchContext = { ...openSwitch, estimatedSpendUsd: p.limits.cost_ceiling_usd_per_task * 10 };
+	const d = applyPolicy(p, eng("cheap"), "strong", [], { immediate: [], hysteresisMet: [], cleanTurns: 3 }, overBudget);
+	assert.equal(d.switched, true, "stepping down must stay available when over budget");
+});
+
+// A payments change does not get cheaper because the budget ran out.
+test("a floor still beats the cost ceiling, and the trace says so", () => {
+	const p = realPolicy();
+	const overBudget: SwitchContext = { ...openSwitch, estimatedSpendUsd: p.limits.cost_ceiling_usd_per_task * 10 };
+	const d = applyPolicy(p, eng("cheap"), "cheap", ["payments/ledger.ts"], noSignals, overBudget);
+	assert.equal(d.to_model, "strong");
+	assert.equal(d.switched, true);
+	assert.equal(d.mandatory, true);
+	assert.equal(d.blocked_by, null);
+	assert.match(d.rule_fired, /floor:/);
+});
+
+test("the ceiling value comes from the YAML, not from code", () => {
+	const tiny = loadPolicyFromString(YAML_FOR_TINY_CEILING());
+	const sw: SwitchContext = { ...openSwitch, estimatedSpendUsd: 0.0001 };
+	const d = applyPolicy(tiny, eng("y"), "x", [], { immediate: ["invalid_tool_call"], hysteresisMet: [], cleanTurns: 0 }, sw);
+	assert.equal(d.switched, false, "a 0.00001 ceiling must bite where 0.50 would not");
+	assert.match(d.blocked_by!, /ceiling=0.00001/);
+});
+
+function YAML_FOR_TINY_CEILING(): string {
+	return minimalSrc().replace("cost_ceiling_usd_per_task: 0.5", "cost_ceiling_usd_per_task: 0.00001");
+}

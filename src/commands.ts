@@ -98,6 +98,8 @@ export interface ReceiptInput {
 	policy: Policy;
 	records: TraceRecord[];
 	usage: CallUsage[];
+	/** Per-call wall clock, for the latency target policy reports on. */
+	latenciesMs?: number[];
 	/** Model name the "what if we had pinned the strong model" line prices. */
 	counterfactualModel: string;
 }
@@ -191,6 +193,32 @@ export function receipt(input: ReceiptInput): string {
 	lines.push(`  ESTIMATED difference: ${delta >= 0 ? "saved" : "extra"} ${usd(Math.abs(delta))}`);
 	lines.push("  Both of the last three lines are ESTIMATES computed from stand-in prices and this run's token counts. They are not money spent.");
 	lines.push("");
+
+	// Latency is reported against the policy target, never used to gate a
+	// decision (policy.limits.latency_target_enforced: false).
+	const lat = (input.latenciesMs ?? []).slice().sort((a, b) => a - b);
+	const target = policy.limits?.latency_target_ms_per_call;
+	lines.push("Latency:");
+	if (lat.length === 0) {
+		lines.push("  no per-call timings recorded");
+	} else {
+		const median = lat[Math.floor((lat.length - 1) / 2)];
+		const over = typeof target === "number" ? lat.filter((ms) => ms > target).length : 0;
+		lines.push(`  median ${median} ms | slowest ${lat[lat.length - 1]} ms | target ${target ?? "n/a"} ms`);
+		lines.push(`  calls over target: ${over} of ${lat.length}${typeof target === "number" ? " (reported only; latency never gates a decision)" : ""}`);
+	}
+	lines.push("");
+
+	const ceiling = policy.limits?.cost_ceiling_usd_per_task;
+	if (typeof ceiling === "number") {
+		const pct = ceiling > 0 ? Math.round((estimatedActual / ceiling) * 100) : 0;
+		lines.push(`Cost ceiling: ${usd(estimatedActual)} of ${usd(ceiling)} used (${pct}%), basis ${policy.limits?.cost_ceiling_basis ?? "unknown"}.`);
+		if (estimatedActual >= ceiling) {
+			lines.push("  Ceiling reached: further non-mandatory upgrades were refused. A floor can still exceed it, and the trace says so when that happens.");
+		}
+		lines.push("");
+	}
+
 	lines.push("Turn routing off with: /route off");
 
 	return lines.join("\n");

@@ -62,6 +62,8 @@ export class Router {
 	 */
 	private lastCallAtByModel = new Map<string, number>();
 	private usage: CallUsage[] = [];
+	/** Per-call wall clock, for the latency target that policy reports on. */
+	private latenciesMs: number[] = [];
 
 	/** Set by `/route off`. While pinned, no decision is applied. */
 	private pinnedModel: string | null = null;
@@ -136,6 +138,7 @@ export class Router {
 
 	recordUsage(u: CallUsage): void {
 		this.usage.push(u);
+		if (this.lastCallStartedMs !== null) this.latenciesMs.push(this.nowMs() - this.lastCallStartedMs);
 		// Only a call that actually produced tokens counts as recovery.
 		//
 		// Pi emits a usage record even for a call that failed upstream, with
@@ -189,6 +192,25 @@ export class Router {
 	private expectedRemainingCalls(): number {
 		const total = this.policy.switching.expected_total_calls_per_task ?? 0;
 		return Math.max(0, total - this.callIndex);
+	}
+
+	/**
+	 * Estimated spend on this task so far, in stand-in-price dollars.
+	 *
+	 * Real spend is $0 on this pool (G6), so the cost ceiling necessarily binds
+	 * on the estimate. Same arithmetic as the receipt, so the number the
+	 * ceiling uses is the number a human is shown.
+	 */
+	estimatedSpendUsd(): number {
+		let total = 0;
+		for (const u of this.usage) {
+			const m = this.policy.models.find((x) => x.name === u.model || x.id === u.model);
+			if (!m) continue;
+			const prov = this.policy.providers[m.provider];
+			total += (u.cacheRead * (prov?.cache_read_multiplier ?? 1) + u.cacheWrite * (prov?.cache_write_multiplier ?? 1) + u.uncachedInput) * (m.input_usd_per_mtok / 1_000_000);
+			total += u.output * (m.output_usd_per_mtok / 1_000_000);
+		}
+		return total;
 	}
 
 	private secondsSinceLastCall(): number {
@@ -263,6 +285,7 @@ export class Router {
 			switchesSoFar: this.switchesSoFar,
 			callsSinceLastSwitch: this.callsSinceLastSwitch,
 			coldCacheReason: est.cold_cache_reason,
+			estimatedSpendUsd: this.estimatedSpendUsd(),
 		});
 
 		const record = this.trace.write({
@@ -276,6 +299,9 @@ export class Router {
 				hysteresis_met: signals.hysteresisMet,
 				clean_turns: signals.cleanTurns,
 				expected_remaining_calls: this.expectedRemainingCalls(),
+				estimated_spend_usd: this.estimatedSpendUsd(),
+				cost_ceiling_usd: this.policy.limits?.cost_ceiling_usd_per_task ?? null,
+				calls_over_latency_target: this.callsOverLatencyTarget(),
 			},
 			engine_output: { model: suggestion.model, effort: suggestion.effort, confidence: suggestion.confidence, reason: suggestion.reason },
 			rule_fired: decision.rule_fired,
@@ -343,6 +369,13 @@ export class Router {
 		// consume the task's switch budget (policy.provider_errors.counts_as_switch).
 	}
 
+	/** How many calls exceeded policy.limits.latency_target_ms_per_call. */
+	callsOverLatencyTarget(): number {
+		const target = this.policy.limits?.latency_target_ms_per_call;
+		if (typeof target !== "number" || target <= 0) return 0;
+		return this.latenciesMs.filter((ms) => ms > target).length;
+	}
+
 	stats() {
 		return {
 			callIndex: this.callIndex,
@@ -350,6 +383,9 @@ export class Router {
 			currentModel: this.currentModelName,
 			pinned: this.pinnedModel,
 			usage: [...this.usage],
+			latenciesMs: [...this.latenciesMs],
+			callsOverLatencyTarget: this.callsOverLatencyTarget(),
+			estimatedSpendUsd: this.estimatedSpendUsd(),
 			touchedPaths: [...this.touchedPaths],
 		};
 	}

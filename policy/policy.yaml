@@ -10,7 +10,7 @@
 # rather than guessing, so keep this file to plain nested maps, lists of maps,
 # and simple scalars.
 
-policy_version: "0.3.0"
+policy_version: "0.4.0"
 
 # Tiers, ordered cheapest -> strongest. A "floor" names a minimum tier, and a
 # step-up/step-down moves by whole tiers along this list.
@@ -186,6 +186,33 @@ switching:
   # Set to "all" to let cost veto upgrades too. Not recommended: it leaves the
   # router unable to escape a failing cheap model while the cache is warm.
   breakeven_applies_to: downgrades_only
+
+# Per-task limits the brief requires policy.yaml to carry.
+#
+# These two are different in kind, and the difference is deliberate rather than
+# an omission:
+#
+#   cost_ceiling_usd_per_task is ENFORCED. Once the task's estimated spend
+#   passes it, non-mandatory upgrades are refused and traced with
+#   blocked_by: cost_ceiling_exceeded. Floors still win -- a payments change
+#   does not get cheaper because the budget ran out -- so the ceiling can be
+#   exceeded by a floor, and the trace says so when it happens.
+#
+#   latency_target_ms_per_call is MEASURED AND REPORTED, not enforced. We have
+#   no evidence that choosing a model on latency improves anything, and gating
+#   on it would be a rule invented to satisfy a checklist. Every call's
+#   observed latency is traced against this target and the receipt reports how
+#   many calls exceeded it, so the number is real and auditable without
+#   pretending to a behaviour we have not justified.
+#
+# The ceiling is in stand-in-price dollars (KNOWN_GAPS G6): actual spend on
+# this free pool is $0, so the ceiling binds on the ESTIMATE. That is stated
+# wherever the figure appears.
+limits:
+  cost_ceiling_usd_per_task: 0.50
+  cost_ceiling_basis: stand-in-estimate
+  latency_target_ms_per_call: 20000
+  latency_target_enforced: false
 
 # Effort is never touched. On Anthropic an effort change invalidates the
 # messages cache, and we have no measurement to justify paying that

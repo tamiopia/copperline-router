@@ -36,8 +36,21 @@ demonstrate cost savings — see KNOWN_GAPS G6.
 
 ## Run
 
-    docker/run.sh            # interactive shell in the sandbox
-    docker/run.sh pi         # Pi, inside the sandbox
+One command for a local routed run:
+
+    docker/run.sh pi -e /repo/src/index.ts --provider openrouter --model "liquid/lfm-3-1.7b:free" -p "<your task>"
+
+One command for a Harbor run (config A, B or Best):
+
+    scripts/run_config.sh Best HELDOUT.md
+
+Other entry points:
+
+    docker/run.sh                                        # shell in the sandbox
+    docker/run.sh sh -c 'node --experimental-strip-types --test test/*.test.ts'
+    docker/run.sh node --experimental-strip-types scripts/gen_policy_md.ts
+    python3 scripts/count_requests.py --all              # provider requests per run
+    python3 scripts/make_results.py                      # RESULTS.md from runs/
 
 Pi runs **only** inside this container. It has no permission system and its
 extensions run with full OS access, so the host home directory is never
@@ -50,8 +63,8 @@ mounted. See CLAUDE.md rule 1.
 | Pi | `@earendil-works/pi-coding-agent@1.8.0` | `docker/Dockerfile` ARG `PI_VERSION` |
 | Node | v22.23.5, from `node:22-bookworm-slim` pinned by digest `sha256:be979e55…`. Pi's floor is >= 22.19.0 | `docker/Dockerfile` |
 | Image | `copperline-pi:1.8.0`, manifest `sha256:b8a99f53…` | `docker build` output |
-| Harbor | not yet pinned (Phase 2) | — |
-| Adapter | not yet chosen (Phase 2) | — |
+| Harbor | **0.28.0** (`uv tool install "harbor==0.28.0"`) | `scripts/run_config.sh` checks it at run time and warns on a mismatch |
+| Adapter | Harbor's **pre-integrated `pi` agent** (`harbor/agents/installed/pi.py`), driven with `--ak`/`--ae`/`--mounts`. No custom adapter was written. | `observations/E5-harbor-load.md` |
 
 Verified from inside the built image on 2026-12-08: Pi 1.8.0, Node v22.23.5,
 git 2.39.5, Python 3.11.2, running as non-root `uid=1000(node)`.
@@ -61,10 +74,28 @@ Exact resolved versions as reported from inside the image:
 
 ## Credits
 
-- [Pi](https://github.com/earendil-works/pi) — the harness. Apache/MIT per repo.
-- No third-party packages beyond Pi are installed yet. Any addition needs the
-  owner's approval first (CLAUDE.md #9) and gets listed here with the licence
-  and a note of exactly which parts are ours.
+- [Pi](https://github.com/earendil-works/pi) — the harness, pinned at 1.8.0.
+  Its bundled `docs/` (extensions, models-configuration, settings, compaction)
+  is the source for the hook contracts and the reasoning-replay behaviour cited
+  in DESIGN.md.
+- [Harbor](https://docs.harborframework.com) 0.28.0 — evaluation harness. Its
+  pre-integrated `pi` adapter is used unmodified; we read its source to learn
+  how it installs Pi and exports `PI_CODING_AGENT_DIR`.
+- [uv](https://github.com/astral-sh/uv) 0.13.13 — installed with the owner's
+  approval solely to run Harbor, which needs Python >= 3.12 (this host has
+  3.11). It manages its own Python and does not touch the system one.
+- **Pi's sub-agent example**: not used. `src/subtask.ts` is written from the
+  documented extension API rather than adapted from the bundled example; if any
+  of that example is later copied in, it will be credited here with the lines
+  taken.
+- **`pi-jev-router` (Jev): not used.** Two reasons, in order. It routes
+  **once per session** (v0.5.0), which cannot express the per-call and
+  sub-task levels this project is required to have. And its published
+  prompt-injection behaviour is the thing we deliberately defend against with
+  floors applied after the engine, so adopting it as engine 2 would remove the
+  contrast the project is trying to measure. Engine 2 is instead a hosted
+  decision model behind the same `Engine` interface.
+- Everything in `src/`, `policy/`, `scripts/` and `test/` is ours.
 
 ## Reading order
 

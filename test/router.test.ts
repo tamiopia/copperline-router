@@ -39,8 +39,11 @@ test("effort is never set, on any decision", () => {
 	router.noteCallStarted(1000);
 	router.decideForNextCall();
 	for (const r of trace.all()) {
+		// The APPLIED effort is always null: the policy never changes it.
 		assert.equal(r.decision?.effort ?? null, null);
-		assert.equal(r.engine_output?.effort ?? null, null);
+		// The engine's suggestion carries a fixed value, so the interface is
+		// complete without the policy ever acting on it.
+		if (r.engine_output) assert.equal(r.engine_output.effort, "default");
 	}
 });
 

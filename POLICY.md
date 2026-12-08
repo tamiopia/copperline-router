@@ -2,7 +2,7 @@
 
 **Generated from `policy/policy.yaml` by `scripts/gen_policy_md.ts`. Do not edit by hand.**
 
-Policy version: `0.3.0`
+Policy version: `0.4.0`
 
 This is the readable view of the rules the running plugin obeys. The code
 reads the YAML at runtime, so if this document and the router ever disagree,
@@ -79,6 +79,13 @@ At most 1 tier(s) per step.
 - Every blocked switch is logged with its rule: yes
 - Break-even prior: 30 calls per task, 500 output tokens per call
 - Break-even may veto: `downgrades_only`. A dearer model never repays its cache re-warm on cost, so with `downgrades_only` an upgrade is never vetoed on cost grounds — it is justified by a signal or a floor. Cost is still priced and traced for it.
+
+## Per-task limits
+
+- **Cost ceiling: 0.5 per task** (basis: `stand-in-estimate`). **Enforced**: once estimated spend reaches it, non-mandatory upgrades are refused and traced as `cost_ceiling_exceeded`. A floor can still exceed it, because a payments change does not get cheaper when the budget runs out — and the trace records it when that happens.
+- **Latency target: 20000 ms per call.** **Not enforced** (`latency_target_enforced: false`). Every call is timed against it and the receipt reports how many exceeded it, but latency never gates a decision: there is no evidence here that picking a model on latency improves anything, and a rule invented to satisfy a checklist would be worse than an honest measurement.
+
+Both figures are in stand-in-price dollars, so the ceiling binds on the ESTIMATE rather than on money spent — every model in this pool is free (KNOWN_GAPS G6).
 
 ## Effort
 

@@ -120,6 +120,14 @@ function render(p: Policy): string {
 	L.push(`- Break-even may veto: \`${p.switching.breakeven_applies_to}\`. A dearer model never repays its cache re-warm on cost, so with \`downgrades_only\` an upgrade is never vetoed on cost grounds — it is justified by a signal or a floor. Cost is still priced and traced for it.`);
 	L.push("");
 
+	L.push("## Per-task limits");
+	L.push("");
+	L.push(`- **Cost ceiling: ${p.limits?.cost_ceiling_usd_per_task} per task** (basis: \`${p.limits?.cost_ceiling_basis}\`). **Enforced**: once estimated spend reaches it, non-mandatory upgrades are refused and traced as \`cost_ceiling_exceeded\`. A floor can still exceed it, because a payments change does not get cheaper when the budget runs out — and the trace records it when that happens.`);
+	L.push(`- **Latency target: ${p.limits?.latency_target_ms_per_call} ms per call.** **Not enforced** (\`latency_target_enforced: ${p.limits?.latency_target_enforced}\`). Every call is timed against it and the receipt reports how many exceeded it, but latency never gates a decision: there is no evidence here that picking a model on latency improves anything, and a rule invented to satisfy a checklist would be worse than an honest measurement.`);
+	L.push("");
+	L.push("Both figures are in stand-in-price dollars, so the ceiling binds on the ESTIMATE rather than on money spent — every model in this pool is free (KNOWN_GAPS G6).");
+	L.push("");
+
 	L.push("## Effort");
 	L.push("");
 	L.push(`Mode: \`${p.effort.mode}\`. The router changes the model only. On some providers an effort change invalidates the message cache, and there is no measurement here to justify paying that.`);

@@ -24,7 +24,7 @@ yaml.ts      small YAML subset reader (no third-party package)
 ```
 
 `applyPolicy`, `estimate` and the formatters are pure functions, so the whole
-decision path is unit-tested with no Pi, no provider and no clock. 102 tests.
+decision path is unit-tested with no Pi, no provider and no clock. 131 tests.
 
 ## When a decision happens
 
@@ -108,6 +108,90 @@ always distinguishable from "chose to stay".
 TTLs, prices and multipliers live in `policy.yaml`. TTL is measured from
 request **start**, not response end; measuring from the response would
 overstate warmth and skip switches we should take.
+
+## The two routing levels: what the work receives, and what it costs
+
+| Level | When it decides | Context the work receives | What that costs |
+|---|---|---|---|
+| **1: per call** | at `turn_end`, applied via `setModel`, effective next call | the **whole existing conversation**, byte-identical to what the previous model saw. Nothing is added, removed or reordered. | the prefix is re-read on the new model. A **read** if that model served a call inside its TTL, otherwise a **write** at 1.25x. Output is priced at the new model's rate. Measured: a return read 1536 of 1597 tokens (E2). |
+| **2: sub-task** | at a sub-task boundary | a **fresh context**: a written spec with goal, files in scope, constraints, and what the parent already learned. It does **not** inherit the parent transcript. | a full prefix **write** for the sub-task's own much smaller prefix, and nothing for the parent's — which is why a sub-task boundary is the cheapest moment to switch. The parent's cache is untouched and still warm when it resumes. |
+
+Level 2 is the only place the plugin composes prompt text, and it does so by
+building a new context rather than editing the current one — which is why it is
+not an exception to the no-prefix-edit rule.
+
+## What a switch loses
+
+A switch is not a pure cost event; some context does not survive it. Evidence
+from Pi's own documentation, bundled with 1.8.0:
+
+- **Earlier reasoning may not be replayed at all.** `supportsReasoningReplay`
+  (default `true`) controls "whether the model accepts reasoning blocks from
+  earlier assistant messages. **When false, earlier reasoning is not sent
+  back**" (`docs/models-configuration.md`). So switching to a model with this
+  disabled silently drops the thinking the previous model produced.
+- **Thinking may have to be reformatted.** `requiresThinkingAsText` decides
+  "whether thinking blocks must be converted to text blocks with `<thinking>`
+  delimiters", and `thinkingFormat` has **eleven** possible values
+  (`openai`, `openrouter`, `deepseek`, `zai`, `qwen`, …). Two models in a pool
+  can therefore disagree about how reasoning is represented, and a switch
+  crosses that boundary.
+- **Providers drop reasoning items in normal operation.** The
+  `notices.reasoningDrops` setting exists to "show a notice when a provider
+  drops reasoning items from a request, such as OpenAI reasoning items after a
+  **prefix mismatch** or Anthropic thinking blocks during recovery"
+  (`docs/settings.md`). A prefix mismatch is exactly what a switch risks.
+- **Tool-call format differs by model.** `requiresNonNullAssistantContent`,
+  `requiresAssistantAfterToolResult` and `requiresToolsWithToolHistory` are all
+  per-model compatibility flags about replaying tool history.
+
+What the router does about it: it changes the **model only**, never the effort
+(`effort.mode: never_change`), which removes the one invalidation we could
+cause ourselves. It does not attempt to translate reasoning between formats —
+Pi owns that, and duplicating it would mean two implementations disagreeing.
+
+**Not yet verified for our own pool.** We have no trace showing reasoning
+actually dropped across one of our switches, because both pool models are
+reached through one gateway with one `thinkingFormat`. Recorded as G26 with a
+cheap check queued after the first real run.
+
+## How compaction is handled
+
+Compaction rewrites history, so the cached prefix is gone regardless of how
+recently a call was made. The plugin subscribes to both
+`session_before_compact` and `session_compact` and marks the cache cold in
+router state; `cost.ts` then returns `cold_cache_reason: after_compaction`,
+which makes every model cold including one used seconds earlier. That is the
+correct reading: it is the prefix that changed, not the clock.
+
+Compaction is therefore one of the three cold-cache triggers that make a switch
+cheap (`idle_exceeds_ttl`, `after_compaction`, `new_subtask`), and the router
+prefers to switch at those moments because the re-warm is owed anyway.
+
+The plugin never performs or alters a compaction, and never edits the summary —
+it only observes that one happened.
+
+Caveat: Pi's own `docs/compaction.md` notes that thinking blocks are omitted
+from the summarisation request. So a compaction already discards reasoning
+before any switch is involved, which is worth separating from switch-caused
+loss when reading a trace.
+
+## How the setModel timing was tested
+
+E4 (`observations/E4-setmodel.md`). A read-only probe extension counted LLM
+calls in `before_provider_request` and called `pi.setModel` during call N, then
+compared `payload.model` — the value actually sent to the provider — on call N
+against call N+1, cross-checked against `message_end`'s `message.model`.
+
+- Run 1, `setModel` during call 1: call 1 went out on nvidia, call 2 on liquid.
+- Run 2, `setModel` during call 2: calls 1-2 nvidia, calls 3-4 liquid. Run 2
+  exists to rule out a first-call artefact.
+
+Conclusion: the change applies at the **next** call and never to the call in
+flight, because `before_provider_request` fires after the payload is built.
+That is why the decision point is `turn_end` and never inside
+`before_provider_request` — deciding there would land one call later than the
+trace claims, making the trace wrong.
 
 ## Honesty about the numbers
 

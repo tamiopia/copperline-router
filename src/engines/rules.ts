@@ -82,9 +82,16 @@ export class RulesEngine implements Engine {
 
 		return {
 			model: modelForTier(this.policy, tiers[idx]).name,
-			// policy.effort.mode is never_change, so the engine never asks for
-			// an effort change it is not allowed to make.
-			effort: null,
+			// Fixed at "default", never varied.
+			//
+			// The engine interface requires an effort so the contract is
+			// complete and a future engine can use it, but policy.effort.mode
+			// is never_change: on some providers an effort change invalidates
+			// the message-level cache, and we have no measurement that would
+			// justify paying for that. "default" means "leave Pi's own
+			// thinking level alone" and is what the policy then applies, which
+			// is nothing. See DESIGN.md.
+			effort: "default",
 			confidence,
 			reason: reasons.join("; "),
 		};

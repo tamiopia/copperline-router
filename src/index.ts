@@ -345,7 +345,7 @@ export default function (pi: any) {
 			}
 
 			if (arg === "receipt") {
-				ctx?.ui?.notify?.(receipt({ policy, records: trace.all(), usage: router.stats().usage, counterfactualModel: policy.models.at(-1)!.name }), "info");
+				ctx?.ui?.notify?.(receipt({ policy, records: trace.all(), usage: router.stats().usage, latenciesMs: router.stats().latenciesMs, counterfactualModel: policy.models.at(-1)!.name }), "info");
 				return;
 			}
 
@@ -354,7 +354,7 @@ export default function (pi: any) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		const text = receipt({ policy, records: trace.all(), usage: router.stats().usage, counterfactualModel: policy.models.at(-1)!.name });
+		const text = receipt({ policy, records: trace.all(), usage: router.stats().usage, latenciesMs: router.stats().latenciesMs, counterfactualModel: policy.models.at(-1)!.name });
 		trace.write({
 			call_index: router.stats().callIndex,
 			level: "receipt",

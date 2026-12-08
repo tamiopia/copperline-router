@@ -88,11 +88,25 @@ test("signals never push past the top tier", () => {
 	assert.equal(out.model, "strong");
 });
 
-test("effort is always null while policy says never_change", () => {
+// The engine's output must CARRY an effort (the interface requires it) but it
+// is fixed, because policy.effort.mode is never_change.
+test("engine always reports a fixed effort, never a varying one", () => {
 	const e = new RulesEngine(realPolicy());
-	for (const text of ["payment bug", "typo", "whatever"]) {
-		assert.equal(e.suggest(features({ taskText: text })).effort, null);
+	const seen = new Set<string | null>();
+	for (const text of ["payment bug", "typo", "whatever", "race condition in auth"]) {
+		seen.add(e.suggest(features({ taskText: text })).effort);
 	}
+	assert.deepEqual([...seen], ["default"], "one fixed value for every input");
+});
+
+test("engine output carries all three required fields", () => {
+	const e = new RulesEngine(realPolicy());
+	const out = e.suggest(features({ taskText: "fix a payment bug" }));
+	assert.equal(typeof out.model, "string");
+	assert.equal(typeof out.effort, "string");
+	assert.equal(typeof out.confidence, "number");
+	assert.ok(out.confidence >= 0 && out.confidence <= 1);
+	assert.equal(typeof out.reason, "string");
 });
 
 test("suggested model name always exists in the policy", () => {
