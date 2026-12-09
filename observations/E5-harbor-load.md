@@ -123,9 +123,9 @@ These cost most of the phase's time and are worth knowing before Friday:
    `docker info` measures 2.4 s when idle. Worth remembering if a Friday run
    fails spuriously at preflight.
 
-## Result
+## Result (2026-12-08 attempt — SUPERSEDED, see "RESULT" at the end of this file)
 
-**Not proven. The extension never got the chance to load — Harbor's agent
+**Not proven at the time. The extension never got the chance to load — Harbor's agent
 setup timed out before Pi existed in the container.** One run was spent, as
 instructed, and it produced `AgentSetupTimeoutError`.
 
@@ -274,3 +274,123 @@ network during a scored run. This removes G9 rather than working around it.
 
 Open question to resolve in step 2: the agent user's `$HOME` inside the task
 container, which decides the discovery target in step 3.
+
+---
+
+# RESULT — 2026-12-09: the extension loads inside Harbor and traces
+
+**G10 closes.** A trace line was produced from inside the Harbor task
+container. Requests spent: **2**.
+
+## The exact command
+
+```bash
+export MSYS_NO_PATHCONV=1          # see "the one bug this exposed" below
+export PATH="$HOME/.local/bin:$PATH"
+set -a; . ./.env; set +a
+
+V="$(cygpath -m "$(pwd)")/vendor"
+T="$(cygpath -m "$(pwd)")/traces/harbor/D"
+
+harbor run -t hello-world/hello-world -a pi \
+  -m "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free" \
+  --ak skip_install=true --ak max_turns=5 \
+  --ae COPPERLINE_TRACE_DIR=/harbor-traces \
+  --ae COPPERLINE_TASK_ID=hello-world \
+  --mounts "[
+    {\"type\":\"bind\",\"source\":\"${V}/linux-x64\",\"target\":\"/opt/copperline\",\"read_only\":true},
+    {\"type\":\"bind\",\"source\":\"${V}/plugin\",\"target\":\"/root/.pi/agent/extensions/copperline\",\"read_only\":true},
+    {\"type\":\"bind\",\"source\":\"${V}/nvm/nvm.sh\",\"target\":\"/root/.nvm/nvm.sh\",\"read_only\":true},
+    {\"type\":\"bind\",\"source\":\"${T}\",\"target\":\"/harbor-traces\"}
+  ]" \
+  -o runs/tuning/stepD
+```
+
+Toolchain built by `scripts/build_toolchain.sh` (Node 22.23.5 + Pi 1.8.0 +
+the plugin as a package + the `nvm.sh` stub).
+
+## The trace line, from inside the container
+
+First line of `runs/tuning/stepD/2026-12-09__05-56-24/hello-world__GcWQyjr/agent/pi.txt`,
+verbatim apart from wrapping:
+
+```json
+{"ts":"2026-12-09T02:57:28.336Z","task_id":"hello-world","session_id":null,
+ "call_index":0,"level":"extension_loaded","policy_version":"0.5.0",
+ "engine":null,
+ "engine_input":{"policy_version":"0.5.0","engine_active":"rules",
+   "models":["cheap","strong"],
+   "trace_file":"C:/Program Files/Git/harbor-traces/decisions.jsonl",
+   "cwd":"/app","pid":53},
+ "engine_output":null,"rule_fired":null,"decision":null,"estimate":null,
+ "reported_usage":null,"provider_error":null,"retry_count":0,
+ "task_outcome":null}
+```
+
+Ten records in all, recovered to `raw/E5-harbor-stepD-trace.jsonl`:
+
+| Level | Count |
+|---|---|
+| `extension_loaded` | 1 |
+| `session_start` | 1 |
+| `call` (priced decisions) | 3 |
+| `provider_response` | 2, both HTTP 200 |
+| `usage` | 2 |
+| `receipt` | 1 |
+
+The decisions read `start:strong` then `hold:strong` three times. That is
+correct rather than a stuck router: with no signals firing the engine may
+escalate but never cheapen without earned clean turns, and the session started
+on strong.
+
+The receipt printed inside the container, including the sections added during
+the spec audit:
+
+```
+  median 2946 ms | slowest 7246 ms | target 20000 ms
+  calls over target: 0 of 2 (reported only; latency never gates a decision)
+Cost ceiling: $0.001061 of $0.5000 used (0%), basis stand-in-estimate.
+```
+
+## What made it work
+
+`--ak skip_install=true` plus the mounted toolchain. The failure moved from
+`AgentSetupTimeoutError` (G9: Harbor's 360 s in-container install of apt + nvm
++ Node + npm, impossible on this connection) to a verifier problem, which means
+setup now completes.
+
+The toolchain was verified against Harbor's own task image **before** spending
+a request: agent user **root**, `HOME=/root`, **x86_64**, **glibc 2.39**, and
+the image ships **no node, no pi and no `~/.nvm`**. That last point is why the
+`nvm.sh` stub is load-bearing — Harbor's adapter unconditionally runs
+`. ~/.nvm/nvm.sh` before `pi`.
+
+## The one bug this exposed
+
+```
+"trace_file":"C:/Program Files/Git/harbor-traces/decisions.jsonl"
+```
+
+Git Bash rewrote the `--ae COPPERLINE_TRACE_DIR=/harbor-traces` value into a
+Windows path, so the plugin wrote its JSONL somewhere nothing was mounted and
+**no file reached the writable mount**. The same MSYS path conversion
+`docker/run.sh` already guards against, hit again on a different command
+(KNOWN_GAPS G29).
+
+The run is still fully evidenced because every record is mirrored to stdout
+behind the `COPPERLINE_TRACE` marker and Harbor captures agent stdout to
+`pi.txt`. That mirror exists because a sandbox filesystem might not be readable
+afterwards; this is the first time it was the only copy.
+
+Fix: `export MSYS_NO_PATHCONV=1` before `harbor run`, now also set at the top
+of `scripts/run_config.sh`.
+
+## Still open after this run
+
+- The task failed with `VerifierTimeoutError: Verifier execution timed out
+  after 120.0 seconds`. That is Harbor's verifier for `hello-world`, downstream
+  of the agent and unrelated to routing: the agent had already finished and its
+  trajectory was written. Recorded as **G28**, because it will affect any
+  scored run.
+- The writable trace mount is still not demonstrated end to end, because of the
+  path bug above. STEP E will show it.

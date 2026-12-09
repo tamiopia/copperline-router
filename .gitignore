@@ -32,3 +32,6 @@ runs/**/*.patch.raw
 .pi/*
 !.pi/extensions/
 !.pi/settings.json
+
+# Mounted toolchain: 341MB of Node+Pi binaries, rebuildable with scripts/build_toolchain.sh
+vendor/

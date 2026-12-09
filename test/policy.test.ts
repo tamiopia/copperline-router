@@ -57,6 +57,10 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		"  mode: never_change",
 		"provider_errors:",
 		"  max_retries: 2",
+		"  max_retry_window_s: 180",
+		"  on_persistent_failure:",
+		"    floored_path: stop_task",
+		"    non_floored_path: temporary_downgrade",
 		"engines:",
 		`  active: ${engineActive}`,
 		"  available:",
@@ -71,7 +75,7 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.4.0");
+	assert.equal(p.policy_version, "0.5.0");
 	assert.deepEqual(p.tiers, ["cheap", "strong"], "mid is gone: its only model is disabled");
 	assert.equal(p.models.length, 2, "disabled models are not routing targets");
 	assert.equal(p.disabled_models.length, 1);
@@ -345,3 +349,96 @@ test("the ceiling value comes from the YAML, not from code", () => {
 function YAML_FOR_TINY_CEILING(): string {
 	return minimalSrc().replace("cost_ceiling_usd_per_task: 0.5", "cost_ceiling_usd_per_task: 0.00001");
 }
+
+// --- G23: what to do when a model keeps failing ---
+
+import { providerFailurePlan } from "../src/policy.ts";
+
+const failState = (over: Partial<{ consecutiveErrors: number; elapsedInWindowS: number; retryAfterS: number | null }> = {}) => ({
+	consecutiveErrors: 1,
+	elapsedInWindowS: 0,
+	retryAfterS: null,
+	...over,
+});
+
+test("G23 rules are declared in policy.yaml", () => {
+	const p = realPolicy();
+	assert.equal(p.provider_errors.max_retry_window_s, 180);
+	assert.equal(p.provider_errors.on_persistent_failure.floored_path, "stop_task");
+	assert.equal(p.provider_errors.on_persistent_failure.non_floored_path, "temporary_downgrade");
+	assert.equal(p.provider_errors.temporary_downgrade.counts_as_switch, false);
+	assert.equal(p.provider_errors.temporary_downgrade.restore_when_available, true);
+});
+
+test("an unknown on_persistent_failure action is refused", () => {
+	const bad = minimalSrc().replace("floored_path: stop_task", "floored_path: shrug");
+	assert.throws(() => loadPolicyFromString(bad), /must be stop_task or temporary_downgrade/);
+});
+
+test("inside both budgets, retry the same model", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "strong", [], failState({ consecutiveErrors: 1, elapsedInWindowS: 5 }));
+	assert.equal(plan.action, "retry");
+	assert.equal(plan.target, null);
+	assert.equal(plan.providerForced, true);
+	assert.ok(plan.waitS > 0);
+});
+
+test("Retry-After from the provider wins over our backoff curve", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "strong", [], failState({ consecutiveErrors: 2, elapsedInWindowS: 5, retryAfterS: 1 }));
+	assert.equal(plan.action, "retry");
+	assert.equal(plan.waitS, 1, "the provider said 1s, so wait 1s");
+});
+
+test("the retry wait never overshoots the remaining window", () => {
+	const p = realPolicy();
+	const windowS = p.provider_errors.max_retry_window_s;
+	const plan = providerFailurePlan(p, "strong", [], failState({ consecutiveErrors: 1, elapsedInWindowS: windowS - 1, retryAfterS: 120 }));
+	assert.ok(plan.waitS <= 1, `waited ${plan.waitS}s with 1s of window left`);
+});
+
+test("cheap failing falls back to strong, same tier or higher", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "cheap", [], failState({ consecutiveErrors: 9, elapsedInWindowS: 999 }));
+	assert.equal(plan.action, "fallback_same_or_higher");
+	assert.equal(plan.target!.name, "strong");
+	assert.equal(plan.providerForced, true);
+});
+
+// The headline G23 case: nothing exists at or above strong.
+test("strong failing on a FLOORED path stops the task rather than downgrading", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "strong", ["payments/ledger.ts"], failState({ consecutiveErrors: 9, elapsedInWindowS: 999 }));
+	assert.equal(plan.action, "stop_task");
+	assert.equal(plan.target, null);
+	assert.match(plan.reason, /payments/);
+	assert.match(plan.reason, /refusing to downgrade below a floor/);
+});
+
+test("strong failing on a non-floored path downgrades temporarily", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "strong", ["web/button.tsx"], failState({ consecutiveErrors: 9, elapsedInWindowS: 999 }));
+	assert.equal(plan.action, "temporary_downgrade");
+	assert.equal(plan.target!.name, "cheap");
+	assert.equal(plan.providerForced, true, "an outage forced this; it is not a routing choice");
+});
+
+test("an auth path is floored too, so it also stops", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "strong", ["auth/session.ts"], failState({ consecutiveErrors: 9, elapsedInWindowS: 999 }));
+	assert.equal(plan.action, "stop_task");
+});
+
+test("the cheapest model failing can still go up, so it is not a stop", () => {
+	const p = realPolicy();
+	const plan = providerFailurePlan(p, "cheap", ["web/x.ts"], failState({ consecutiveErrors: 9, elapsedInWindowS: 999 }));
+	assert.equal(plan.action, "fallback_same_or_higher", "cheap can always escalate to strong");
+	assert.equal(plan.target!.name, "strong");
+});
+
+test("the retry window comes from the YAML, not from code", () => {
+	const shortWindow = loadPolicyFromString(minimalSrc().replace("max_retry_window_s: 180", "max_retry_window_s: 5"));
+	const plan = providerFailurePlan(shortWindow, "y", ["web/x.ts"], failState({ consecutiveErrors: 1, elapsedInWindowS: 6 }));
+	assert.notEqual(plan.action, "retry", "6s elapsed is past a 5s window");
+});

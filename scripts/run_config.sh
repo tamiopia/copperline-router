@@ -6,9 +6,15 @@
 #   scripts/run_config.sh Best   observations/fixtures/tuning-ids.txt
 #
 # Configs:
-#   A     pinned strong model, routing OFF  (--no-extensions)
-#   B     pinned cheap model,  routing OFF  (--no-extensions)
-#   Best  routing ON, our extension loaded
+#   A     pinned strong model, routing OFF
+#   B     pinned cheap model,  routing OFF
+#   Best  routing ON
+#
+# "Routing off" keeps the plugin LOADED and logging, and only stops it deciding:
+# it pins one model and never calls setModel. That matters for comparability --
+# A and Best then differ in routing alone, not in whether anything was
+# instrumented, so a difference in results cannot be blamed on the plugin's
+# presence.
 #
 # Harbor runs on the HOST, never inside our Pi sandbox, and no docker.sock is
 # ever mounted into a container (CLAUDE.md #1). Harbor talks to the Docker
@@ -18,6 +24,12 @@
 # file under observations/ or runs/tuning and land in runs/tuning/ instead, so
 # they can never be mistaken for held-out results (CLAUDE.md #4).
 set -euo pipefail
+
+# Git Bash rewrites absolute paths in command arguments into Windows paths.
+# That silently turned --ae COPPERLINE_TRACE_DIR=/harbor-traces into
+# C:/Program Files/Git/harbor-traces during the STEP D run, so the plugin wrote
+# its trace where nothing was mounted (KNOWN_GAPS G29).
+export MSYS_NO_PATHCONV=1
 
 CONFIG="${1:-}"
 IDS_FILE="${2:-}"
@@ -75,28 +87,32 @@ fi
 # The mounted toolchain: Node 22 + Pi + our plugin, built once on the host and
 # mounted read-only, so no task container installs anything at run time. See
 # observations/E5-harbor-load.md for why (a 360 s install timeout).
-TOOLCHAIN="${REPO_HOST}/vendor/linux-x64"
+VENDOR="${REPO_HOST}/vendor"
 TRACE_DIR="${REPO_HOST}/traces/harbor/${CONFIG}"
 mkdir -p "${REPO_ROOT}/traces/harbor/${CONFIG}" "${OUT_DIR}"
 
-MOUNTS="[{\"type\":\"bind\",\"source\":\"${TOOLCHAIN}\",\"target\":\"/opt/copperline\",\"read_only\":true},{\"type\":\"bind\",\"source\":\"${TRACE_DIR}\",\"target\":\"/harbor-traces\"}]"
-
-AK=(--ak "version=${PI_VERSION}" --ak "max_turns=${MAX_TURNS}")
-AE=(--ae "COPPERLINE_TRACE_DIR=/harbor-traces")
-if [[ -d "${REPO_ROOT}/vendor/linux-x64" ]]; then
-  AK+=(--ak skip_install=true)
-  AE+=(--ae "PATH=/opt/copperline/bin:/usr/local/bin:/usr/bin:/bin")
-else
-  echo "WARNING: ${REPO_ROOT}/vendor/linux-x64 missing; falling back to Harbor's in-container install," >&2
-  echo "         which has a 360 s timeout and has failed on this connection (KNOWN_GAPS G9)." >&2
+if [[ ! -d "${REPO_ROOT}/vendor/linux-x64" ]]; then
+  echo "ERROR: ${REPO_ROOT}/vendor/linux-x64 missing. Run scripts/build_toolchain.sh first." >&2
+  echo "       Harbor's in-container install has a 360 s timeout and fails on this" >&2
+  echo "       connection (KNOWN_GAPS G9), so there is no usable fallback." >&2
+  exit 1
 fi
 
-# Config A and B pin one model and disable every extension, so "routing off"
-# means the plugin is not loaded at all rather than loaded-but-idle. That keeps
-# the control genuinely uninstrumented.
+# Mount layout proven by the STEP D run (observations/E5-harbor-load.md).
+# The agent user is root with HOME=/root, taken from Harbor's source
+# (environment.default_user is None, so the image default applies) and
+# confirmed against Harbor's own task image.
+MOUNTS="[{\"type\":\"bind\",\"source\":\"${VENDOR}/linux-x64\",\"target\":\"/opt/copperline\",\"read_only\":true},{\"type\":\"bind\",\"source\":\"${VENDOR}/plugin\",\"target\":\"/root/.pi/agent/extensions/copperline\",\"read_only\":true},{\"type\":\"bind\",\"source\":\"${VENDOR}/nvm/nvm.sh\",\"target\":\"/root/.nvm/nvm.sh\",\"read_only\":true},{\"type\":\"bind\",\"source\":\"${TRACE_DIR}\",\"target\":\"/harbor-traces\"}]"
+
+# No --ak version: the toolchain is mounted, so Harbor installs nothing.
+AK=(--ak skip_install=true --ak "max_turns=${MAX_TURNS}")
+AE=(--ae "COPPERLINE_TRACE_DIR=/harbor-traces")
+
+# Routing off: plugin loaded, same logging, pinned, never calls setModel.
 if [[ "$ROUTING" == "off" ]]; then
-  AE+=(--ae "PI_EXTRA_ARGS=--no-extensions")
-  echo "config ${CONFIG}: routing OFF, pinned to ${MODEL}"
+  PIN_NAME="strong"; [[ "$CONFIG" == "B" ]] && PIN_NAME="cheap"
+  AE+=(--ae "COPPERLINE_ROUTING=off" --ae "COPPERLINE_PIN_MODEL=${PIN_NAME}")
+  echo "config ${CONFIG}: routing OFF, pinned to ${PIN_NAME} (${MODEL}); plugin still loaded and logging"
 else
   echo "config ${CONFIG}: routing ON, starting on ${MODEL}"
 fi

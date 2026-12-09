@@ -108,8 +108,11 @@ export interface Policy {
 	provider_errors: {
 		max_retries: number;
 		honour_retry_after: boolean;
+		max_retry_window_s: number;
 		fallback_min_tier: string;
 		counts_as_switch: boolean;
+		on_persistent_failure: { floored_path: string; non_floored_path: string };
+		temporary_downgrade: { counts_as_switch: boolean; restore_when_available: boolean };
 		trace_fields: string[];
 	};
 	engines: {
@@ -191,6 +194,15 @@ export function loadPolicyFromString(src: string): Policy {
 	must(root.provider_errors as YamlValue, "provider_errors");
 	must(root.engines as YamlValue, "engines");
 	must(root.floors_enforcement as YamlValue, "floors_enforcement");
+	const pe = asRecord(must(root.provider_errors as YamlValue, "provider_errors"), "provider_errors");
+	must(pe.max_retry_window_s, "provider_errors.max_retry_window_s");
+	const onFail = asRecord(must(pe.on_persistent_failure as YamlValue, "provider_errors.on_persistent_failure"), "on_persistent_failure");
+	for (const key of ["floored_path", "non_floored_path"]) {
+		const v = String(must(onFail[key], `provider_errors.on_persistent_failure.${key}`));
+		if (!["stop_task", "temporary_downgrade"].includes(v)) {
+			throw new Error(`policy: on_persistent_failure.${key} must be stop_task or temporary_downgrade, got "${v}"`);
+		}
+	}
 	const limits = asRecord(must(root.limits as YamlValue, "limits"), "limits");
 	must(limits.cost_ceiling_usd_per_task, "limits.cost_ceiling_usd_per_task");
 	must(limits.latency_target_ms_per_call, "limits.latency_target_ms_per_call");
@@ -246,6 +258,10 @@ export const POLICY_KEYS_READ_BY_CODE: string[] = [
 	"effort.mode",
 	"context_integrity.edit_request_prefix",
 	"provider_errors.max_retries",
+	"provider_errors.max_retry_window_s",
+	"provider_errors.on_persistent_failure.floored_path",
+	"provider_errors.on_persistent_failure.non_floored_path",
+	"provider_errors.temporary_downgrade.restore_when_available",
 	"provider_errors.honour_retry_after",
 	"provider_errors.fallback_min_tier",
 	"provider_errors.counts_as_switch",
@@ -510,4 +526,103 @@ export function fallbackModel(policy: Policy, failingModelName: string): PolicyM
 		.filter((m) => m.name !== failing.name && tierIndex(policy, m.tier) >= minIdx)
 		.sort((a, b) => tierIndex(policy, a.tier) - tierIndex(policy, b.tier));
 	return candidates[0] ?? null;
+}
+
+
+/**
+ * What to do about a model that keeps failing (KNOWN_GAPS G23).
+ *
+ * Pure, so the branch a real outage would take can be tested without one.
+ *
+ * The shape of the answer is deliberately asymmetric. Off a floored path a
+ * weaker answer beats no answer, so we drop a tier and keep going. On a floored
+ * path there is nothing safe left to do, so the task stops: a stalled task is
+ * recoverable, a payments change made by the wrong model is not.
+ */
+export type ProviderFailureAction = "retry" | "fallback_same_or_higher" | "temporary_downgrade" | "stop_task";
+
+export interface ProviderFailurePlan {
+	action: ProviderFailureAction;
+	/** Model to move to, when the action implies one. */
+	target: PolicyModel | null;
+	/** Seconds to wait before the next attempt, when retrying. */
+	waitS: number;
+	reason: string;
+	/** True when this move must not be counted as a routing switch. */
+	providerForced: boolean;
+}
+
+export function providerFailurePlan(
+	policy: Policy,
+	failingModelName: string,
+	touchedPaths: string[],
+	state: { consecutiveErrors: number; elapsedInWindowS: number; retryAfterS: number | null },
+): ProviderFailurePlan {
+	const pe = policy.provider_errors;
+	const maxRetries = pe.max_retries ?? 0;
+	const windowS = pe.max_retry_window_s ?? 0;
+
+	// Still inside both budgets: wait and try the same model again. Honour the
+	// provider's own Retry-After when it sent one, since it knows better than
+	// our backoff curve; otherwise grow the wait with the attempt count.
+	const withinRetries = state.consecutiveErrors <= maxRetries;
+	const withinWindow = state.elapsedInWindowS < windowS;
+	if (withinRetries && withinWindow) {
+		const backoff = pe.honour_retry_after && state.retryAfterS !== null ? state.retryAfterS : Math.min(2 ** state.consecutiveErrors, 30);
+		return {
+			action: "retry",
+			target: null,
+			waitS: Math.max(0, Math.min(backoff, Math.max(0, windowS - state.elapsedInWindowS))),
+			reason: `retry ${state.consecutiveErrors}/${maxRetries} within ${windowS}s window`,
+			providerForced: true,
+		};
+	}
+
+	// Prefer a healthy model at the same tier or higher. On a two-model pool
+	// this returns null for the top tier, which is the case G23 is about.
+	const sameOrHigher = fallbackModel(policy, failingModelName);
+	if (sameOrHigher) {
+		return {
+			action: "fallback_same_or_higher",
+			target: sameOrHigher,
+			waitS: 0,
+			reason: `${failingModelName} persistently failing; moving to ${sameOrHigher.name} at the same tier or higher`,
+			providerForced: true,
+		};
+	}
+
+	const floor = floorTierFor(policy, touchedPaths);
+	const onFloor = floor.tier !== null;
+	const choice = onFloor ? pe.on_persistent_failure?.floored_path : pe.on_persistent_failure?.non_floored_path;
+
+	if (choice === "stop_task" || onFloor) {
+		return {
+			action: "stop_task",
+			target: null,
+			waitS: 0,
+			reason: onFloor
+				? `${failingModelName} unavailable after ${windowS}s and the task touches ${floor.rule?.path_glob} which floors at ${floor.tier}; refusing to downgrade below a floor`
+				: `${failingModelName} unavailable after ${windowS}s and policy says stop_task`,
+			providerForced: true,
+		};
+	}
+
+	// Temporary downgrade: cheapest available tier, explicitly provider-forced.
+	const cheapest = modelForTier(policy, policy.tiers[0]);
+	if (cheapest.name === failingModelName) {
+		return {
+			action: "stop_task",
+			target: null,
+			waitS: 0,
+			reason: `${failingModelName} is already the cheapest model and is unavailable; nothing left to fall back to`,
+			providerForced: true,
+		};
+	}
+	return {
+		action: "temporary_downgrade",
+		target: cheapest,
+		waitS: 0,
+		reason: `${failingModelName} unavailable after ${windowS}s on a non-floored path; temporarily using ${cheapest.name}`,
+		providerForced: true,
+	};
 }

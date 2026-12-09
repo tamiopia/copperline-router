@@ -10,7 +10,7 @@
 # rather than guessing, so keep this file to plain nested maps, lists of maps,
 # and simple scalars.
 
-policy_version: "0.4.0"
+policy_version: "0.5.0"
 
 # Tiers, ordered cheapest -> strongest. A "floor" names a minimum tier, and a
 # step-up/step-down moves by whole tiers along this list.
@@ -235,10 +235,37 @@ context_integrity:
 provider_errors:
   max_retries: 2
   honour_retry_after: true
-  # If a model keeps failing, move to another model at the same tier or higher
-  # — never downgrade to recover from someone else's outage.
+  # Total time we will spend retrying one model before giving up on it, in
+  # seconds. Backoff honours Retry-After when the provider sends one (measured
+  # values have been as low as 1 s), so this is a wall-clock ceiling on the
+  # whole retry sequence rather than a per-attempt timeout.
+  max_retry_window_s: 180
+  # Prefer another model at the same tier or higher — never downgrade to
+  # recover from someone else's outage. With a two-model pool there is nothing
+  # at or above `strong`, which is what `on_persistent_failure` below is for.
   fallback_min_tier: same
   counts_as_switch: false
+
+  # What to do when the retry window is exhausted and the model is still down.
+  # The answer differs by path, because the cost of being wrong differs
+  # (KNOWN_GAPS G23).
+  on_persistent_failure:
+    # A floored path must never run on a weaker model, so there is nothing safe
+    # left to do: stop the task and say why. A stalled task is recoverable; a
+    # payments change made by the wrong model is not.
+    floored_path: stop_task
+    # Off a floored path, a weaker answer beats no answer, so drop to the
+    # cheapest available model and keep going.
+    non_floored_path: temporary_downgrade
+
+  temporary_downgrade:
+    # NOT a routing decision: the router did not choose this, an outage forced
+    # it. decision.switched stays false and switch counts exclude it, exactly
+    # as for a retry (observations/E6).
+    counts_as_switch: false
+    # Go back up as soon as the preferred model answers again. Without this the
+    # outage would silently become the new normal for the rest of the task.
+    restore_when_available: true
   trace_fields:
     - provider_error
     - retry_count

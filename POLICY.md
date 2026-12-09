@@ -2,7 +2,7 @@
 
 **Generated from `policy/policy.yaml` by `scripts/gen_policy_md.ts`. Do not edit by hand.**
 
-Policy version: `0.4.0`
+Policy version: `0.5.0`
 
 This is the readable view of the rules the running plugin obeys. The code
 reads the YAML at runtime, so if this document and the router ever disagree,

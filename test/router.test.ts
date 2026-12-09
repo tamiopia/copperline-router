@@ -308,3 +308,98 @@ test("a usage record with real tokens does clear the tally", () => {
 	router.recordUsage({ cacheRead: 0, cacheWrite: 0, uncachedInput: 1200, output: 40, costUsdFromProvider: 0, model: "cheap" });
 	assert.equal(router.recordProviderError(err).retryCount, 1, "a real success resets the tally");
 });
+
+// --- configs A and B: pinned, same logging, never decides ---
+
+test("while pinned, repeated decisions never switch and never leave a decision to apply", () => {
+	const { router, trace, advance } = build("cheap");
+	router.pin("strong");
+	router.setTaskText("security migration touching payments");
+	router.notePath("payments/ledger.ts");
+
+	for (let i = 0; i < 5; i++) {
+		router.noteCallStarted(10_000);
+		advance(1);
+		// null is what index.ts checks before it would ever call setModel.
+		assert.equal(router.decideForNextCall(), null, `decision ${i} must be null while pinned`);
+	}
+
+	assert.equal(trace.switches().length, 0, "a pinned run makes no switches");
+	assert.equal(router.currentModel, "strong", "and never leaves the pinned model");
+	// Even a floored path cannot move a pinned run: routing is off, so the
+	// floor is not enforced either. That is the honest consequence of pinning
+	// and is why A/B are controls rather than safe configurations.
+	const offRecords = trace.all().filter((r) => r.level === "routing_off");
+	assert.equal(offRecords.length, 5, "every decision point is still logged");
+	assert.ok(offRecords.every((r) => r.decision?.switched === false));
+});
+
+test("a pinned run still logs, so A/B are instrumented like Best", () => {
+	const { router, trace } = build("cheap");
+	router.pin("cheap");
+	router.noteCallStarted(5000);
+	router.decideForNextCall();
+	router.recordUsage({ cacheRead: 100, cacheWrite: 0, uncachedInput: 900, output: 50, costUsdFromProvider: 0, model: "cheap" });
+	const levels = trace.all().map((r) => r.level);
+	assert.ok(levels.includes("routing_off"), "the decision point is recorded");
+	assert.ok(router.stats().usage.length === 1, "usage is still collected");
+	assert.ok(trace.all().every((r) => r.policy_version === router.policy.policy_version), "every record carries the policy version");
+});
+
+// --- G23 wiring through the router ---
+
+test("a persistent outage on a floored path stops the task and traces it", () => {
+	const { router, trace } = build("strong");
+	router.notePath("payments/ledger.ts");
+	const err = { code: 429, limit_source: "upstream_provider_shared_pool" };
+	for (let i = 0; i < 4; i++) router.recordProviderError(err);
+	const plan = router.planForProviderFailure(null);
+	assert.equal(plan.action, "stop_task");
+	router.recordProviderUnavailable(plan);
+	const rec = trace.all().at(-1)!;
+	assert.equal(rec.level, "provider_unavailable");
+	assert.equal(rec.task_outcome, "stopped_provider_unavailable");
+	assert.match(String(rec.engine_input.reason), /refusing to downgrade below a floor/);
+});
+
+test("a persistent outage off a floored path downgrades without spending switch budget", () => {
+	const { router, trace } = build("strong");
+	router.notePath("web/button.tsx");
+	const err = { code: 429, limit_source: "upstream_provider_shared_pool" };
+	for (let i = 0; i < 4; i++) router.recordProviderError(err);
+	const plan = router.planForProviderFailure(null);
+	assert.equal(plan.action, "temporary_downgrade");
+
+	const before = router.stats().switches;
+	router.applyProviderForcedMove(plan.target!, plan);
+	assert.equal(router.currentModel, "cheap");
+	assert.equal(router.stats().switches, before, "an outage must not spend switch budget");
+	assert.equal(router.isTemporarilyDowngraded, true);
+
+	const rec = trace.all().at(-1)!;
+	assert.equal(rec.level, "provider_forced_downgrade");
+	assert.equal(rec.decision?.switched, false, "provider-forced, so not a switch");
+	assert.equal(trace.switches().length, 0);
+});
+
+test("once the preferred model answers again, the router climbs back", () => {
+	const { router, trace } = build("strong");
+	router.notePath("web/button.tsx");
+	for (let i = 0; i < 4; i++) router.recordProviderError({ code: 429 });
+	const plan = router.planForProviderFailure(null);
+	router.applyProviderForcedMove(plan.target!, plan);
+
+	const restore = router.pendingRestoreTarget();
+	assert.equal(restore!.name, "strong", "we remember what we were pushed off");
+	router.applyRestore(restore!);
+	assert.equal(router.currentModel, "strong");
+	assert.equal(router.isTemporarilyDowngraded, false);
+	assert.equal(trace.all().at(-1)!.level, "provider_forced_restore");
+	assert.equal(trace.switches().length, 0, "neither leg counts as a routing switch");
+});
+
+test("there is nothing to restore when we were never downgraded", () => {
+	const { router } = build("strong");
+	assert.equal(router.pendingRestoreTarget(), null);
+	assert.equal(router.isTemporarilyDowngraded, false);
+});

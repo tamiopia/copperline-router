@@ -14,7 +14,7 @@
 
 import { estimate, type CostEstimate } from "./cost.ts";
 import type { Engine } from "./engines/types.ts";
-import { applyPolicy, fallbackModel, modelByName, type Decision, type Policy, type PolicyModel } from "./policy.ts";
+import { applyPolicy, fallbackModel, modelByName, providerFailurePlan, type Decision, type Policy, type PolicyModel, type ProviderFailurePlan } from "./policy.ts";
 import { Signals } from "./signals.ts";
 import type { TraceProviderError, TraceRecord, TraceWriter } from "./trace.ts";
 
@@ -70,6 +70,17 @@ export class Router {
 
 	/** Consecutive provider failures on the current model. */
 	private consecutiveProviderErrors = 0;
+	/** When the current failure streak began, for the retry window (G23). */
+	private providerErrorWindowStartMs: number | null = null;
+	/**
+	 * Model we were on before an outage forced us down, or null.
+	 *
+	 * A temporary downgrade is not a routing decision — an outage chose it — so
+	 * it never counts as a switch, and we climb back as soon as the preferred
+	 * model answers again. Without that, the outage silently becomes the new
+	 * normal for the rest of the task.
+	 */
+	private temporaryDowngradeFrom: string | null = null;
 
 	constructor(opts: RouterOptions) {
 		this.policy = opts.policy;
@@ -148,7 +159,87 @@ export class Router {
 		// would sit on a dead model forever. Found in the G15 run
 		// (observations/G15-signal-test.md).
 		const producedTokens = u.output > 0 || u.uncachedInput > 0 || u.cacheRead > 0 || u.cacheWrite > 0;
-		if (producedTokens) this.consecutiveProviderErrors = 0;
+		if (producedTokens) {
+			this.consecutiveProviderErrors = 0;
+			this.providerErrorWindowStartMs = null;
+		}
+	}
+
+	/** True when an outage forced us below the model we would otherwise use. */
+	get isTemporarilyDowngraded(): boolean {
+		return this.temporaryDowngradeFrom !== null;
+	}
+
+	/** Decide what to do about a model that keeps failing (G23). */
+	planForProviderFailure(retryAfterS: number | null): ProviderFailurePlan {
+		if (this.providerErrorWindowStartMs === null) this.providerErrorWindowStartMs = this.nowMs();
+		const elapsedInWindowS = (this.nowMs() - this.providerErrorWindowStartMs) / 1000;
+		return providerFailurePlan(this.policy, this.currentModelName ?? this.policy.models[0].name, this.touchedPaths, {
+			consecutiveErrors: this.consecutiveProviderErrors,
+			elapsedInWindowS,
+			retryAfterS,
+		});
+	}
+
+	/**
+	 * Record a provider-forced move. Deliberately does NOT touch
+	 * switchesSoFar: an outage must not spend the task's switch budget
+	 * (policy.provider_errors.counts_as_switch = false).
+	 */
+	applyProviderForcedMove(target: PolicyModel, plan: ProviderFailurePlan): void {
+		const from = this.currentModelName;
+		if (plan.action === "temporary_downgrade" && from) this.temporaryDowngradeFrom = from;
+		this.currentModelName = target.name;
+		this.consecutiveProviderErrors = 0;
+		this.providerErrorWindowStartMs = null;
+		this.trace.write({
+			call_index: this.callIndex,
+			level: plan.action === "temporary_downgrade" ? "provider_forced_downgrade" : "provider_forced_fallback",
+			engine: null,
+			engine_input: { plan: plan.action, reason: plan.reason, restore_to: this.temporaryDowngradeFrom },
+			rule_fired: `provider_forced:${plan.action}`,
+			decision: {
+				from_model: from,
+				to_model: target.name,
+				effort: null,
+				// NOT a switch: the router did not choose this.
+				switched: false,
+			},
+		});
+	}
+
+	/** The model to climb back to, or null if we are not downgraded. */
+	pendingRestoreTarget(): PolicyModel | null {
+		if (this.temporaryDowngradeFrom === null) return null;
+		if (this.policy.provider_errors.temporary_downgrade?.restore_when_available === false) return null;
+		return modelByName(this.policy, this.temporaryDowngradeFrom);
+	}
+
+	applyRestore(target: PolicyModel): void {
+		const from = this.currentModelName;
+		this.temporaryDowngradeFrom = null;
+		this.currentModelName = target.name;
+		this.trace.write({
+			call_index: this.callIndex,
+			level: "provider_forced_restore",
+			engine: null,
+			engine_input: { reason: `${target.name} answered again; leaving the temporary downgrade` },
+			rule_fired: "provider_forced:restore",
+			decision: { from_model: from, to_model: target.name, effort: null, switched: false },
+		});
+	}
+
+	/** Trace a task we are stopping because nothing safe is left (G23). */
+	recordProviderUnavailable(plan: ProviderFailurePlan): void {
+		this.trace.write({
+			call_index: this.callIndex,
+			level: "provider_unavailable",
+			engine: null,
+			engine_input: { reason: plan.reason, touched_paths: this.touchedPaths.slice(0, 10) },
+			rule_fired: "provider_unavailable:stop_task",
+			decision: null,
+			task_outcome: "stopped_provider_unavailable",
+		});
 	}
 
 	/**

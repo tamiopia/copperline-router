@@ -19,7 +19,7 @@
  * Effort is never changed (policy.effort.mode = never_change).
  */
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { receipt, routeExplanation } from "./commands.ts";
@@ -75,6 +75,27 @@ export default function (pi: any) {
 
 	const router = new Router({ policy, engine: new RulesEngine(policy), trace, startModel: null });
 
+	// Proof of load, written before any session exists.
+	//
+	// Every other record needs a session or a provider call, so a run that dies
+	// during setup leaves no evidence the extension was ever there — which is
+	// exactly the state KNOWN_GAPS G10 is about. This line costs no provider
+	// request and distinguishes "the plugin did not load" from "the plugin
+	// loaded and the run failed for another reason".
+	trace.write({
+		call_index: 0,
+		level: "extension_loaded",
+		engine: null,
+		engine_input: {
+			policy_version: policy.policy_version,
+			engine_active: policy.engines.active,
+			models: policy.models.map((m) => m.name),
+			trace_file: traceFile,
+			cwd: process.cwd(),
+			pid: process.pid,
+		},
+	});
+
 	/**
 	 * Tool arguments, captured at tool_execution_start and keyed by call id.
 	 *
@@ -85,6 +106,27 @@ export default function (pi: any) {
 	 * confirmed by the G15 run.
 	 */
 	const toolArgs = new Map<string, any>();
+
+	// Routing off (configs A and B): pin one model and stop deciding, but keep
+	// the plugin loaded and logging exactly as it does with routing on. A and
+	// Best then differ in routing alone, so a difference in results cannot be
+	// blamed on whether anything was instrumented.
+	if ((process.env.COPPERLINE_ROUTING ?? "on").toLowerCase() === "off") {
+		const pinName = process.env.COPPERLINE_PIN_MODEL ?? policy.models.at(-1)!.name;
+		try {
+			router.pin(pinName);
+			trace.write({
+				call_index: 0,
+				level: "routing_off",
+				engine: null,
+				engine_input: { pinned_to: pinName, source: "COPPERLINE_ROUTING=off" },
+				rule_fired: `pinned:${pinName}`,
+				decision: { from_model: pinName, to_model: pinName, effort: null, switched: false },
+			});
+		} catch (err) {
+			throw new Error(`copperline: COPPERLINE_PIN_MODEL="${pinName}" is not a model in policy.yaml (${String(err)})`);
+		}
+	}
 
 	/** Guards the pre-call-1 decision so it happens exactly once. */
 	let firstDecisionMade = false;
@@ -100,6 +142,10 @@ export default function (pi: any) {
 	let turnProducedTokens = false;
 
 	async function applyDecision(ctx: any, opts: { newSubtask?: boolean; beforeFirstCall?: boolean } = {}): Promise<void> {
+		// Belt and braces for configs A and B: while pinned, setModel is never
+		// reached. decideForNextCall already returns null when pinned, but this
+		// makes the guarantee local and obvious rather than inherited.
+		if (router.isPinned) return;
 		const outcome = router.decideForNextCall(opts);
 		if (!outcome || !outcome.decision.switched) return;
 		const target = modelByName(policy, outcome.decision.to_model);
@@ -355,6 +401,18 @@ export default function (pi: any) {
 
 	pi.on("session_shutdown", async () => {
 		const text = receipt({ policy, records: trace.all(), usage: router.stats().usage, latenciesMs: router.stats().latenciesMs, counterfactualModel: policy.models.at(-1)!.name });
+
+		// Write the receipt to a file as well as stdout, so a Harbor run leaves
+		// one per task in runs/ rather than only in captured agent output.
+		const receiptPath = process.env.COPPERLINE_RECEIPT_FILE ?? join(dirname(traceFile), `receipt-${process.env.COPPERLINE_TASK_ID ?? "task"}.txt`);
+		try {
+			mkdirSync(dirname(receiptPath), { recursive: true });
+			writeFileSync(receiptPath, text + "
+");
+		} catch (err) {
+			console.error(`[copperline] could not write receipt to ${receiptPath}: ${String(err)}`);
+		}
+
 		trace.write({
 			call_index: router.stats().callIndex,
 			level: "receipt",
