@@ -31,6 +31,23 @@ check the raw data rather than take the claim.
 | 21 | Prices: every runnable model is 0/0, so a measured saving is $0 vs $0; paid listings of the same models are used as stand-ins | `observations/models.md`, `policy/policy.yaml` | **yes** |
 | 22 | A TLS-intercepting antivirus root CA re-signed every leaf on the dev machine | KNOWN_GAPS G12 | **yes** (now disabled) |
 
+## The three admitted scenarios, mechanism by mechanism
+
+The rubric reads each mechanism against a source. This table is the answer for
+the three scenarios that are admitted. The scenario ids carry our handle on the
+platform (`tamiopia23-`).
+
+| Scenario | Component | Mechanism | What the source backs |
+|---|---|---|---|
+| `review-tasks-came-back-cheap` | `model-router` | `policy_field_renamed` | **Our own measurement.** `observations/G15-signal-test.md` records the I6 bug: a field read on the wrong event returned the default, and the step-up fired for the wrong reason. That is the same mechanism — a lookup that misses and silently takes the default. External backing is the general practice of schema validation on config, which we do **not** cite, so this row rests on our own run. |
+| `cache-hits-say-zero` | `llm-premium` | `usage_fields_renamed` | The cache-token field has a **different name on each provider we use**: Anthropic reports `cache_read_input_tokens`, OpenRouter and OpenAI report `prompt_tokens_details.cached_tokens` (rows 13 and 14; measured in `observations/E1-cache-reporting.md` and `observations/E7-e2e-routing.md`). A rename is therefore not hypothetical here — we already read two shapes, and an account that changes API version changes which one it sends. |
+| `cheap-tier-spend-vanished` | `llm-economy` | `usage_fields_renamed` | Same sources as the row above, on the second account. The extra claim in this scenario is that a missing field reads as a zero cost rather than an error, which is what our own reader does: `src/index.ts` writes `cost_usd: null` when `cost.totalFromProvider` is falsy, and null and zero look the same to a spend total. Measured: `observations/raw/E7-e2e-trace.jsonl` has both a `null` row and a `0` row. |
+
+Two things this table does **not** claim. Nobody documents an incident exactly
+like Copperline's, because Copperline is fictional (CLAUDE.md). And the 300 s
+cache TTL and the shared-pool 429s are background for the priors in
+`PREDICTIONS.md`, not sources for any of the three mechanisms.
+
 ## Where the plugin's own behaviour is defined
 
 Cited in the incidents as plugin features rather than as external mechanisms:

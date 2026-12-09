@@ -1,21 +1,29 @@
 # PREDICTIONS
 
-**Frozen at the interim commit.** The owner fills every `P = __`; the reasons
-and detection rules below are drafted and should be edited rather than trusted.
+**Frozen at the interim commit.** The three `P` values were set on 9 Dec from
+the reasons and detection rules below. The owner may change any of them; each
+one carries a note saying how it was set, so a reviewer can argue with the
+number rather than guess where it came from.
 
-Admitted incidents: **I1, I2, I5, I6, I7** (see `interim/INCIDENTS.md`).
+Admitted scenarios (see `interim/ADMISSION.md`):
+
+| Scenario | Root cause | Hash |
+|---|---|---|
+| `review-tasks-came-back-cheap` | `model-router` / `policy_field_renamed` | `sha256:62619c8f0bd69338ed2db96b061ad2f248a06ca3ecccecbd6d8609e876118ba3` |
+| `cache-hits-say-zero` | `llm-premium` / `usage_fields_renamed` | `sha256:f2fee3bce20eea1b0a1b21caa803ae0ffbdcf58d4618a69c90ca2394d63d0aa1` |
+| `cheap-tier-spend-vanished` | `llm-economy` / `usage_fields_renamed` | `sha256:be3f1061e0e3fe46511d50e7f2c7911dba680f76ba4a4f65aeb394edafe19af6` |
 
 ## What is being predicted
 
 Each `P` is the probability that **the class of failure defined by that
-incident's detection rule occurs at least once inside the window**.
+scenario's detection rule occurs at least once inside the window**.
 
-This is deliberately a claim about the *class*, not about the specific bug we
-already found and fixed. The detection rule is the definition: if a new,
-different defect trips the same rule, the prediction resolves yes. A fixed bug
-recurring would also trip it, but is not what the number is mainly about. The
-rules are written to be mechanical, so "did this class occur" is decided by a
-script over trace files rather than by judgement.
+This is a claim about the *class*, not about the one instance the scenario
+describes. The detection rule is the definition: if a new, different defect
+trips the same rule, the prediction resolves yes. A fixed bug recurring would
+also trip it, but is not what the number is mainly about. The rules are written
+to be mechanical, so "did this class occur" is decided by a script over trace
+files rather than by judgement.
 
 ## Window
 
@@ -31,25 +39,18 @@ script over trace files rather than by judgement.
 
 ## Earlier occurrences — recorded, not scored
 
-Four of the five classes have already been observed **before** the window, in
-the course of building the plugin. They are listed so the reasoning is
-checkable and so nobody later mistakes them for confirmations:
+No earlier occurrence of these three classes is recorded in `observations/`.
+The nearest measurements are about other classes and are listed only so the
+priors can be argued from something real:
 
-| Class | Earlier occurrence | Where | Fixed in |
-|---|---|---|---|
-| I1 | trace claimed `strong` while all 6 calls ran on `cheap` | `observations/E7-e2e-routing.md` | `76edc62` |
-| I2 | receipt printed `made 0` switches with a two-model mix | `observations/E7-e2e-routing.md` | `e846200` |
-| I6 | test failures counted as `failed_commands_in_a_row` | `observations/G15-signal-test.md` | `e846200` |
-| I7 | `retry_count` reset on every 429, fallback never fired | `observations/G15-signal-test.md` | `e846200` |
+| Measurement | What it shows | Where |
+|---|---|---|
+| cache TTL | the prompt cache expires at about 300 s | `observations/E3-cache-ttl.md` |
+| shared-pool 429s | provider refusals happen often and are not our quota | `observations/E6-shared-pool-429.md` |
 
-I5 has **no** earlier occurrence of the class: the TTL mechanism is measured
-(E3) but no run has yet produced a receipt whose savings figure was shown to be
-wrong. The local runs so far were far too fast to exceed the TTL — calls were
-1–8 s apart.
-
-None of the four rows above count towards any `P`. They are the reason the
-priors are not near zero, which is a different thing from being evidence that
-the prediction came true.
+Neither counts towards any `P`. They are the reason the priors are not near
+zero, which is a different thing from being evidence that a prediction came
+true.
 
 ## How FAILURES.md will score these
 
@@ -62,178 +63,144 @@ exclusion stated rather than quietly dropped.
 
 ---
 
-## I1 — Router state diverges from provider state
+## P1 — The router reads a policy value under a name the file no longer carries
 
-**P = __**
+Scenario: `review-tasks-came-back-cheap`.
 
-**Class.** The router's recorded belief about which model is in use disagrees
-with what the provider actually served, in the same run.
+**P = 0.25**
 
-**Reason (draft).** The specific hole is closed: `session_start` now seeds the
-router from `ctx.model`, with two regression tests. But the class is wider than
-the fix. The seeding depends on `ctx.model.id` matching a model declared in
-`policy.yaml`, and the trace has a dedicated value for when it does not —
-`start:unknown_model_not_in_policy`. A Harbor run is exactly the case that can
-produce it, because Harbor selects the model from its own `-m` flag rather than
-from our policy. Two further paths write `currentModel` without going through a
-traced decision: `applyProviderFallback` (I7's recovery path) and `pin` behind
-`/route off`. Each is a place the belief can move without the provider moving.
+*How the number was set.* We rename keys in `policy.yaml` ourselves, and the
+router has no check that the key it reads exists — but the file changed only
+once in the last four days. A rename that drops a floor, inside a two-day
+window, is possible and not likely, so a quarter.
 
-**Detection rule.** Over every window trace: for each `usage` record, resolve
-`engine_input.message_model` to a policy model name, and compare it with
-`decision.to_model` from the nearest preceding `call` record. Any mismatch is
-an occurrence. Scripted, not eyeballed.
+**Class.** The router looks a policy value up under one field name. The policy
+file stops carrying that name, so the lookup finds nothing, the router uses its
+default, and a rule that the file still states is never applied. The visible
+result is work running below the tier floor while the policy says it must not.
 
----
+**Reason (draft).** The scenario shows one instance: a cleanup rewrote the file
+under another name. The class is wider than that instance. Any rename, any
+schema change, any hand edit that drops a key produces the same silent default,
+and the router has no check that the field it reads exists. The default is a
+valid tier, so nothing errors. Arguing up: the policy file is a plain file that
+people edit, and the router's only guard is the lookup itself. Arguing down: the
+file changes rarely, and a change that removes a key is usually noticed in
+review.
 
-## I2 — A provider failure corrupts a routing count
-
-**P = __**
-
-**Class.** A reported routing statistic (switches made, blocked, model mix) is
-wrong because a provider error was conflated with a routing decision, in either
-direction — under-count or over-count.
-
-**Reason (draft).** The invariant is now explicit: provider errors get their
-own trace record with `decision: null`, verified end-to-end in
-`observations/G18-switch-count.md`. What keeps the probability off the floor is
-that the *driver* is outside our control and frequent: E6 measured 429s on 4 of
-11 requests, and the G15 run saw 4 more in one task. Any new code path that
-records an error and a decision together would reproduce the class, and
-`subtask.ts` (STEP C) introduces exactly such a path — a second place where
-decisions are written, at the sub-task boundary. The fallback path in I7 also
-changes the model without spending switch budget, which is a count that could
-drift the other way.
-
-**Detection rule.** Two parts, either sufficient.
-(a) Any window trace record where `provider_error` is non-null **and**
-`decision.switched` is true — the defect itself, which should be impossible.
-(b) For each window run, compare the receipt's `Switches: made N` against the
-number of distinct model transitions in that run's `usage` records; if
-transitions > 0 and N = 0, that is an occurrence.
+**Detection rule.** Over every window trace, take each `call` record. For every
+path in `engine_input.touched_paths` (the trace keeps at most 10 per record)
+that matches a `path_glob` in `policy.floors`, read that floor's `min_tier`.
+Resolve the tier of `decision.to_model` from `policy.models[].tier`. Any record
+where that tier is below `min_tier` is an occurrence. Separately report any such
+record where `decision.mandatory` is false and `rule_fired` does not start with
+`floor:` — the floor was stated and was not applied.
 
 ---
 
-## I5 — A reported cost figure is materially wrong
+## P2 — A provider renames a usage field and our reader fills zero
 
-**P = __**
+Scenario: `cache-hits-say-zero`.
 
-**Class.** A cost or savings number shown to a human (receipt, `/route`) is
-wrong about what actually happened, because the aggregation assumed cache
-warmth that the run did not have.
+**P = 0.10**
 
-**Reason (draft).** The mechanism is measured and not in doubt: the cache
-expires at ~300 s (E3 — held at +20 s, gone at +310 s), and the receipt infers
-warmth per call from `cache_read > 0`. Whether the class *occurs* depends on
-whether any run in the window has a gap longer than the TTL, which is a
-property of the task rather than the router. Arguing up: SWE-rebench tasks run
-test suites, Harbor adds container work between calls, and a single long gap in
-a single run is enough to trip the rule. Arguing down: `--ak max_turns` caps
-task length, our local runs were 1–8 s between calls, and the class is only
-*visible* on a model that caches at all — `cache_observed: true` currently
-holds for the cheap tier only, so a run that stays on strong cannot trip it.
+*How the number was set.* This needs the vendor to change a usage field name
+first, and both accounts can be pinned to an API version. Nothing in the last
+four days moved. The window is two days, so this is the lowest of the three.
 
-This class is also the one where the router is *correct* and the reporting is
-wrong, so FAILURES.md should record any occurrence as a reporting failure, not
-a routing failure.
+**Class.** A provider changes the name of a field in its usage report. Our
+reader looks for the old name, finds nothing, and records 0 for that quantity
+instead of failing. A number shown to a human — cache hit rate, cost per task —
+is then wrong, and the router prices its own switches from that wrong number.
 
-**Detection rule.** Restricted to calls on models with `cache_observed: true`.
-An occurrence is a window run containing at least one trace record where
-`estimate.cold_cache_reason == "idle_exceeds_ttl"` **and**
-`estimate.seconds_since_last_call > estimate.cache_ttl_s`, **and** whose
-receipt prints a non-zero `ESTIMATED difference: saved`. In words: the run
-demonstrably paid a cold re-warm and the summary still claimed a saving
-without accounting for it. Report the count of such runs and, separately, how
-many TTL-exceeding gaps occurred overall.
+**Reason (draft).** The scenario shows one instance: an account moved to the
+provider's new API version. The class is wider: any provider change to a field
+name, a nesting level or a unit produces the same silent zero, because a missing
+key and a real zero look the same to the reader. Arguing up: providers do change
+their usage shapes, and we read two of them with different field names already.
+Arguing down: the account can be pinned to a version, and a change is usually
+announced.
 
----
-
-## I6 — A signal is mislabelled or silently never fires
-
-**P = __**
-
-**Class.** A step-up or step-down is attributed to the wrong signal, or a
-declared signal never fires because its extractor cannot see the evidence.
-
-**Reason (draft).** The highest of the five, on the plain argument that **only
-one of six signals has been observed working**. `failing_test_runs_in_a_row` is
-verified after the fix in `e846200`; `same_file_edits`,
-`turns_without_progress`, `invalid_tool_call` and `broken_output_format` have
-never been seen firing against live Pi output (KNOWN_GAPS G15). Two of those
-rest on guesses of the same kind that already failed once:
-`invalid_tool_call` matches phrases like "invalid argument" in result text, and
-nothing has ever matched it. The failure is silent by construction — a signal
-that never fires looks exactly like a condition that never occurred — which is
-why the class deserves a higher number than the fixed instance would suggest.
-The mitigation that lowers it: an unreadable command now refuses to classify
-and logs, converting a future silent failure into a visible one.
-
-**Detection rule.** Either of:
-(a) a window run containing two or more failing test runs (visible in tool
-results) where `engine_input.signals.failingTestRunsInARow` never exceeds 0;
-(b) a window step-up whose `rule_fired` names a signal unsupported by that
-run's own counters — for example `step_up:failed_commands_in_a_row` on a run
-where no `bash` tool call returned an error.
-Also report, without scoring, which of the six signals were observed firing at
-all during the window; a signal still at zero after the final runs is reported
-as unverified in KNOWN_GAPS rather than as a pass.
+**Detection rule.** Restricted to policy models with `cache_observed: true`
+(only `cheap` today). The trace splits one call over two records: a `call`
+record carries `estimate.cache_warm` and no usage, and a `usage` record carries
+`reported_usage` plus `engine_input.message_model` (the provider id). Join them
+on `call_index`. An occurrence is a joined pair where
+`reported_usage.cache_read == 0`, `reported_usage.uncached_input > 0`, and
+`estimate.cache_warm` is true. Report the count of such pairs. For the second
+count, read the receipt text file: the `receipt` trace record carries only
+`switches`, `calls` and `models_used`, not the hit rate.
 
 ---
 
-## I7 — The router fails to leave a failing model
+## P3 — A cost row reads zero and no alarm fires
 
-**P = __**
+Scenario: `cheap-tier-spend-vanished`.
 
-**Class.** A run suffers repeated provider errors on one model and the router
-neither falls back nor stops, because its own error accounting does not reach
-the threshold in `policy.yaml`.
+**P = 0.15**
 
-**Reason (draft).** Fixed and regression-tested in `e846200`: only a call that
-produced tokens now clears the consecutive-error tally. The reason the number
-is not near zero is the environment. Shared-pool 429s are routine here (E6: 4
-of 11; G15: 4 in one task), the mid tier was 429ing on 8 of ~10 attempts the
-evening before the interim, and the fallback path has **never been observed
-completing successfully** — in the one run where it fired, the target was
-itself unavailable. So the recovery branch is essentially untested in
-production conditions, and `fallbackModel` returns `null` when the failing
-model is already the top tier, which is precisely the configuration a Best run
-uses when it steps up.
+*How the number was set.* Same vendor condition as P2, plus one more way in:
+a usage record that never reaches the meter also reads as a zero row. Two paths
+into the class, so slightly above P2.
 
-**Detection rule.** A window run where three or more consecutive
-`provider_error` records name the same model, `retry_count` never exceeds
-`provider_errors.max_retries`, and no `model_select` or decision record naming
-a different model follows. Separately report any run that ends with zero
-successful calls, which is the user-visible version of the same failure.
+**Class.** An account serves tokens and its cost rows record zero, so the spend
+total is too low and a budget alarm that watches that total never fires. The
+failure is silent in both directions: the number is wrong, and the guard that
+would have caught a wrong number is fed by the same wrong number.
+
+**Reason (draft).** The scenario shows one instance: the cheap account moved to
+the provider's new API version and its rows billed nothing. The class is wider
+than the version change. Any path that drops a usage record, bills it at zero,
+or writes it to a partition nobody reads produces the same silence, and the
+alarm cannot tell "no spend" from "no data". Arguing up: the cheap account
+carries most of the day's calls, so one broken reader hides most of the spend
+line, and the alarm is the only guard. Arguing down: the vendor's own page still
+shows the calls, so a person comparing the two pages can see the gap.
+
+**Detection rule.** Over every window run: any `usage` record where
+`reported_usage.output > 0` and `reported_usage.cost_usd` is null. Resolve the
+model from `engine_input.message_model` against `policy.models[].id`, and
+require a non-zero `input_usd_per_mtok` or `output_usd_per_mtok`. A literal
+`cost_usd: 0` is **not** an occurrence: every model on this pool is free, so the
+provider reports 0 truthfully (E7). Null means the provider sent no cost, which
+is the silent zero. Separately, any hour in which a model served calls and its
+spend row stayed 0 while the budget alarm stayed quiet. That second count needs
+the dashboard or alarm artefact, not the trace; report it unresolved if no such
+artefact exists.
 
 ---
 
-## Spares, not predicted unless promoted
+## Field names, checked against the code
 
-- **S1 warm-return mispricing** (measured, E2/G20). If promoted, detection
-  rule: a window record with `blocked_by` containing
-  `warm_cache_below_breakeven` whose `wanted_model` appeared in an earlier
-  `usage` record of the same run within that model's TTL.
-- **S2 front-of-request edit** (documentation only). Detection rule: on a
-  `cache_observed: true` model, `cache_read == 0` on a call with
-  `estimate.cache_warm: true` and `prefix_tokens > 1024`, with no intervening
-  switch.
-- **S3 effort change** (documentation only). Cannot occur while
-  `effort.mode: never_change` holds; detection rule would be any trace record
-  with non-null `decision.effort`.
+Every field above is written by `src/trace.ts` or `src/router.ts`. Three names
+in an earlier draft did not exist and are now gone: `floor_paths` (the trace
+carries `engine_input.touched_paths`; the globs live in `policy.floors`), a
+router "floor value" (the trace carries `decision.mandatory` and a `floor:`
+`rule_fired`), and a hit rate on the receipt record (it is in the receipt text
+file only).
 
 ## Honest notes for the owner before filling in numbers
 
-1. **The numbers are about classes, not about the four bugs we fixed.** Those
-   four are listed above as earlier occurrences and are explicitly not scored.
-   Resist letting "we fixed it" drag every `P` towards zero: in each case the
-   fix closes one instance and the detection rule covers a family.
-2. **I6 should probably be the highest** and **I5 the most uncertain** — I5
-   depends on task shape, not on our code, and a short window of fast runs
-   could easily contain no TTL-exceeding gap at all.
-3. **The window may be thin.** Free tier is 50 requests/day, Harbor extension
-   loading is still unproven (G10), and held-out ids do not arrive until
-   Friday. Few runs means several rules may be unresolvable; the scoring note
-   above says such rows are excluded and declared, not silently dropped.
-4. **Three rules can fire on a single trace** (I1, I2, I7), which is
-   deliberate — with a small window, a rule needing many runs to resolve is a
-   rule that will not resolve.
+1. **The numbers are about classes, not about the three scenarios.** Each
+   scenario is one instance of its class. Resist letting "we wrote it down"
+   drag every `P` towards zero: the scenario names one path into the class, and
+   the detection rule covers a family.
+2. **P1 is the one our own code can cause.** The router is the reader, so a
+   change on our side can produce it. P2 and P3 need a provider to change
+   something first, so they depend on the vendor as well as on us.
+3. **P3 is the hardest to see.** A zero row looks like a quiet account, so the
+   rule may resolve only if someone compares our rows with the vendor page. If
+   the window has no such comparison, report the row as unresolved.
+4. **The window may be thin.** Free tier is 50 requests/day, and held-out ids
+   do not arrive until Friday. Few runs means several rules may be
+   unresolvable; the scoring note above says such rows are excluded and
+   declared, not silently dropped.
+5. **All three rules can fire on a single trace**, which is deliberate — with a
+   small window, a rule needing many runs to resolve is a rule that will not
+   resolve.
+6. **The three values add up to 0.50, not to 1.0.** That is deliberate: they are
+   three separate probabilities, not three slices of one pie. Nothing forces
+   them to sum to anything.
+7. **The values are the agent's, not the owner's.** Raise them if you think a
+   rename or a usage change is likelier than I do; the reasons above are the
+   argument, so change the argument too, not only the number.
