@@ -88,19 +88,18 @@ turn, and each fix was confirmed by the next run:
    It must name `policy_field_renamed` and `usage_fields_renamed` with their
    component and the evidence that they exist. It also lives outside
    `interim/world/`, so it is not in `package.zip`.
-3. **review-tasks-came-back-cheap v1.0.4 is a draft, and it is not checked.**
-   The public half said review work was "under payments/ and auth/" while the
-   router's floor paths are `review` and `plan`, and it said "our audit trail
-   says the floor held" with no evidence. 1.0.4 swaps those names and drops the
-   audit-trail claim, and adds nothing else. The platform still holds the
-   admitted 1.0.3, and `package.zip` still holds the 1.0.3 files, so the two
-   agree; local `scenario.yaml` does not.
-4. The first dry run of 1.0.4 failed to compile with `reporter_cannot_describe`
-   ("noor: the saw lines do not cover what the brief says they saw"). The
-   persona card was then cut back to the shape that passed in 1.0.3, with only
-   the path names changed. **That fix is untested:** the local shell broke (the
-   bundled `bash.exe` went missing) before the dry run could be repeated.
-5. Commit and tag `interim` (nothing is committed yet).
+3. **Done: review-tasks-came-back-cheap v1.0.4 is admitted.** The check ended
+   `status: passed`, `admitted: true`, `failed_checks: []`. Job
+   `61739836-7983-4a6d-baf2-8ce12c618e81`, report
+   `01a25ce4-cb3c-76ab-a8a8-dc6c4e3012bc`. The hash was
+   `sha256:ae125c01a5b67d6563e6757d16786ac0858d469c6af268916020551c3804d18a`
+   at the dry run, at the save and at the check, so the file that passed is the
+   file in this repo. The platform now holds 1.0.4.
+4. **Done: the fix for `reporter_cannot_describe` is tested.** The repeat dry
+   run returned `outcome: new_version`, `version_label: 1.0.4`, `warnings: []`.
+5. **Done: commit and tag.** Commit `ed9978b`, tag `interim`. The offline steps
+   ran with the Git bash in `C:\Program Files\Git`, because the runtime shell
+   is broken.
 6. `project_submit` — not run. `can_submit: true`, `submissions_left: 2`,
    due `2026-12-10T20:00:00+00:00`.
 
@@ -171,13 +170,15 @@ prepare: trace one scenario from the first symptom to the root cause out loud,
 and be able to say why each `P` is the size it is. `PREDICTIONS.md` note 7 says
 the numbers are mine, so you own them once you accept them.
 
-**Everything marked "blocked" needs the local shell, which is down because
-`bash.exe` is missing from the Freebuff runtime.** Nothing marked done has been
-checked against the platform.
+**The Freebuff runtime shell is still down:** `bash.exe` is missing, and the
+name is refused when it is copied back. The offline steps and the commits run
+with the Git bash in `C:\Program Files\Git` instead. The platform results above
+come from real calls to the platform, not from a local test.
 
-## Decision on the unchecked `review-tasks-came-back-cheap` 1.0.4
+## `review-tasks-came-back-cheap` 1.0.4: one sentence, and it passed
 
-**Decision: keep 1.0.4, and make it a one-sentence change.**
+**Decision: keep 1.0.4, and make it a one-sentence change. Result: the check
+passed and the version is admitted.**
 
 What happened. I first rewrote the whole brief to replace "payments/ and auth/"
 with "review and plan" and to drop the unsupported claim "our audit trail says
@@ -202,7 +203,10 @@ and Yusuf's card do back.
 - `impact` is not the field that `reporter_cannot_describe` read; that error
   named `personas[0].card.saw`.
 
-**Consequence if the check never runs:** the platform keeps admitted 1.0.3, and
-the local file differs by one sentence. That is a clean, explainable difference,
-not a broken draft. `package.zip` is built from whatever is on disk, so the
-script below makes the two agree again.
+**Result of the 1.0.4 check, 2026-12-09.** Dry run: `outcome: new_version`,
+`version_label: 1.0.4`, `warnings: []`, `saved: false`. Save: `saved: true`.
+Check: `status: passed`, `passed: true`, `admitted: true`, `failed_checks: []`,
+`reasons: []`, `final: true`, `finished_at: 2026-12-09T22:20:27.854851Z`, job
+`61739836-7983-4a6d-baf2-8ce12c618e81`, report
+`01a25ce4-cb3c-76ab-a8a8-dc6c4e3012bc`. `package.zip` holds the same 1.0.4
+files, so the repo and the platform agree again.
