@@ -26,7 +26,7 @@ function inputs(over: Partial<CostInputs> = {}): CostInputs {
 
 test("TTL comes from policy, not from code", () => {
 	assert.equal(cacheWarmth(P, inputs()).ttl, 300);
-	assert.equal(P.providers.openrouter.cache_ttl_s, 300);
+	assert.equal(P.providers.groq.cache_ttl_s, 300);
 });
 
 test("cache is warm inside the TTL and cold past it", () => {
@@ -50,34 +50,39 @@ test("no prefix means nothing to keep warm", () => {
 	assert.equal(cacheWarmth(P, inputs({ prefixTokens: 0 })).reason, "no_prefix");
 });
 
-// Hand-checkable arithmetic. strong: in 0.25, out 2.00 $/Mtok. cheap: in 0.08, out 0.20.
-// read multiplier 0.1, write multiplier 1.25. prefix 10k tokens, out 500/call.
+// Hand-checkable arithmetic (policy 0.16.0). strong (gpt-oss-120b, Groq list): in 0.33, out 0.71 $/Mtok, read 0.5, write 1.0. cheap (gpt-oss-20b): in 0.17, out 0.36.
+// Groq read multiplier 0.5, write multiplier 1.0. prefix 10k tokens, out 500/call.
 test("per-call components match hand arithmetic", () => {
 	const e = estimate(P, inputs({ expectedRemainingCalls: 1, secondsSinceLastCall: 10 }));
-	// Staying, warm, 1 call: 10000*0.25/1e6*0.1 + 500*2.00/1e6
-	//                      = 0.00025            + 0.001      = 0.00125
-	assert.ok(Math.abs(e.stay_cost - 0.00125) < 1e-12, `stay_cost was ${e.stay_cost}`);
-	// Switching, 1 call: 10000*0.08/1e6*1.25 + 500*0.20/1e6
-	//                  = 0.001               + 0.0001        = 0.0011
-	assert.ok(Math.abs(e.switch_cost - 0.0011) < 1e-12, `switch_cost was ${e.switch_cost}`);
+	// Staying, warm, 1 call: 10000*0.33/1e6*0.5 + 500*0.71/1e6
+	//                      = 0.00165         + 0.000355      = 0.002005
+	assert.ok(Math.abs(e.stay_cost - 0.002005) < 1e-12, `stay_cost was ${e.stay_cost}`);
+	// Switching, 1 call: 10000*0.17/1e6*1.0 + 500*0.36/1e6
+	//                  = 0.0017              + 0.00018         = 0.00188
+	assert.ok(Math.abs(e.switch_cost - 0.00188) < 1e-12, `switch_cost was ${e.switch_cost}`);
 });
+
+// Real strong is now the Groq 120B (policy 0.16.0). groqStrong is kept as
+// the named fixture for the crossover tests: same prices, so the arithmetic
+// below now also describes the real pool.
+const groqStrong = { ...strong, provider: "groq", input_usd_per_mtok: 0.33, output_usd_per_mtok: 0.71 };
 
 test("a warm cache makes a short remaining run favour staying", () => {
 	// Few calls left: the re-warm on the new model cannot be earned back.
-	const e = estimate(P, inputs({ prefixTokens: 200_000, expectedRemainingCalls: 1, expectedOutputTokensPerCall: 50 }));
+	const e = estimate(P, inputs({ fromModel: groqStrong, prefixTokens: 200_000, expectedRemainingCalls: 1, expectedOutputTokensPerCall: 50 }));
 	assert.equal(e.cache_warm, true);
 	assert.ok(e.switch_cost > e.stay_cost, "switching should look worse here");
 	assert.ok(e.break_even_calls > 1);
 });
 
 test("a long remaining run favours switching to the cheaper model", () => {
-	const e = estimate(P, inputs({ prefixTokens: 200_000, expectedRemainingCalls: 200, expectedOutputTokensPerCall: 500 }));
+	const e = estimate(P, inputs({ fromModel: groqStrong, prefixTokens: 200_000, expectedRemainingCalls: 200, expectedOutputTokensPerCall: 500 }));
 	assert.ok(e.switch_cost < e.stay_cost, "over many calls the cheaper model wins");
 	assert.ok(e.break_even_calls < 200);
 });
 
 test("break-even is the crossover point, and the costs agree with it", () => {
-	const base = inputs({ prefixTokens: 200_000, expectedOutputTokensPerCall: 500 });
+	const base = inputs({ fromModel: groqStrong, prefixTokens: 200_000, expectedOutputTokensPerCall: 500 });
 	const n = estimate(P, base).break_even_calls;
 	assert.ok(Number.isFinite(n) && n > 1, `break-even was ${n}`);
 
@@ -127,9 +132,9 @@ test("counterfactual cost of staying on one model sums per call", () => {
 		{ prefixTokens: 10_000, outputTokens: 500, cacheWarm: true },
 	];
 	const got = counterfactualCost(P, strong, calls);
-	// cold: 10000*0.25/1e6*1.25 = 0.003125 ; out 500*2/1e6 = 0.001
-	// warm: 10000*0.25/1e6*0.1  = 0.00025  ; out 0.001
-	assert.ok(Math.abs(got - (0.003125 + 0.001 + 0.00025 + 0.001)) < 1e-12, `got ${got}`);
+	// cold: 10000*0.33/1e6*1.0 = 0.0033 ; out 500*0.71/1e6 = 0.000355
+	// warm: 10000*0.33/1e6*0.5  = 0.00165 ; out 500*0.71/1e6 = 0.000355
+	assert.ok(Math.abs(got - (0.003655 + 0.002005)) < 1e-12, `got ${got}`);
 });
 
 test("unknown provider fails loudly instead of pricing at zero", () => {
@@ -143,16 +148,16 @@ test("first visit to a model pays a cache write", () => {
 	const e = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: null }));
 	assert.equal(e.target_cache_warm, false);
 	assert.equal(e.target_last_used_s, null);
-	// 100000 * 0.08/1e6 * 1.25 (write) + 500 * 0.20/1e6
-	assert.ok(Math.abs(e.switch_cost - (0.01 + 0.0001)) < 1e-12, `switch_cost ${e.switch_cost}`);
+	// 100000 * 0.17/1e6 * 1.0 (write) + 500 * 0.36/1e6
+	assert.ok(Math.abs(e.switch_cost - (0.017 + 0.00018)) < 1e-12, `switch_cost ${e.switch_cost}`);
 });
 
 test("warm return to a model inside its TTL pays a cache READ, not a write", () => {
 	const e = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: 60 }));
 	assert.equal(e.target_cache_warm, true);
 	assert.equal(e.target_last_used_s, 60);
-	// 100000 * 0.08/1e6 * 0.1 (read) + 500 * 0.20/1e6
-	assert.ok(Math.abs(e.switch_cost - (0.0008 + 0.0001)) < 1e-12, `switch_cost ${e.switch_cost}`);
+	// 100000 * 0.17/1e6 * 0.5 (read) + 500 * 0.36/1e6
+	assert.ok(Math.abs(e.switch_cost - (0.0085 + 0.00018)) < 1e-12, `switch_cost ${e.switch_cost}`);
 
 	const cold = estimate(P, inputs({ prefixTokens: 100_000, expectedRemainingCalls: 1, targetLastUsedSecondsAgo: null }));
 	assert.ok(e.switch_cost < cold.switch_cost, "a return must be cheaper than a first visit");
@@ -166,7 +171,7 @@ test("expired return, past the target's TTL, pays a write again", () => {
 });
 
 test("the TTL boundary comes from policy, not from code", () => {
-	const ttl = P.providers.openrouter.cache_ttl_s;
+	const ttl = P.providers.groq.cache_ttl_s;
 	assert.equal(estimate(P, inputs({ targetLastUsedSecondsAgo: ttl })).target_cache_warm, true, "exactly at the TTL is still warm");
 	assert.equal(estimate(P, inputs({ targetLastUsedSecondsAgo: ttl + 1 })).target_cache_warm, false);
 });

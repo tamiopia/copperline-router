@@ -88,6 +88,17 @@ function render(p: Policy): string {
 	L.push("If this were off, a spent switch budget or a warm-cache break-even test could block a floor-mandated upgrade, and the session would keep running below a floor — making the floor advisory rather than a floor.");
 	L.push("");
 
+	L.push("## What counts as progress");
+	L.push("");
+	if (p.progress?.require_edit_or_test) {
+		L.push("Progress means a code change (the edit or write tool, or a write through bash: in-place sed, a redirect, tee, patch) or a test run. Reading a file or grepping is investigation, not progress.");
+		L.push("");
+		L.push("So `turns_without_progress` counts a turn that only read files, and a clean turn for step-down does not start counting until the task has changed code or run the tests. Before that, nothing shows the task is going well, so a cheap model has not earned a step-down. Measured 2026-12-12 (KNOWN_GAPS G42, observations/E15): with the old rule the router stepped strong -> cheap after three read-only turns, and `turns_without_progress` never fired in a run that made no edit in 20 calls.");
+	} else {
+		L.push("Progress is any turn that produced tokens and had a working tool call, including a turn that only read files.");
+	}
+	L.push("");
+
 	L.push("## Step up");
 	L.push("");
 	L.push(`Immediate, on first occurrence: ${(p.step_up.immediate ?? []).map((s) => `\`${s}\``).join(", ") || "none"}`);
@@ -146,6 +157,43 @@ function render(p: Policy): string {
 	L.push(`- Traced as: ${(p.provider_errors.trace_fields ?? []).map((f) => `\`${f}\``).join(", ")}`);
 	L.push("");
 
+	L.push("## Context guard (tokens-per-minute limit)");
+	L.push("");
+	L.push(`Enabled: ${p.context_guard?.enabled ? "yes" : "no"}. One tool result may add at most ${p.context_guard?.tool_result_limit_tokens} tokens to the context, and at least ${p.context_guard?.tool_result_min_tokens} when the context is already near the limit (that case is traced as over_budget); the guard never calls \`ctx.compact()\` (a live run proved that ends the agent run); it waits out the oldest window entry when the per-minute limit would be exceeded: ${p.context_guard?.wait_for_window ? "yes" : "no"}.`);
+	L.push("");
+	L.push(`A request is estimated at \`chars / ${p.context_guard?.estimate_chars_per_token}\` plus ${p.context_guard?.headroom_tokens} headroom tokens for the system prompt and tool schemas. A request estimated above the limit is traced as \`over_limit\`, because a wait cannot shrink the request itself.`);
+	L.push("");
+	L.push("A wait alone cannot fix an oversized request, so the guard shrinks a tool result before it enters the context. It never edits the request prefix (see Context integrity). Per-model free-plan caps:");
+	L.push("");
+	L.push("| Name | Tokens per minute | Requests per minute |");
+	L.push("|---|---|---|");
+	for (const m of p.models) L.push(`| ${m.name} | ${m.tokens_per_minute ?? "—"} | ${m.requests_per_minute ?? "—"} |`);
+	L.push("");
+
+	L.push("## System prompt tool list line");
+	L.push("");
+	L.push(p.tool_list_line?.enabled ? "Enabled: yes." : "Enabled: no.");
+	L.push("");
+	if (p.tool_list_line?.enabled && p.tool_list_line?.text) {
+		L.push("One line is added to the system prompt, built from the real tool list of the request (" + "`{tools}` is replaced at runtime" + "):");
+		L.push("");
+		L.push("> " + p.tool_list_line.text);
+		L.push("");
+	}
+	L.push("");
+	L.push("## Recovery from harness stops");
+	L.push("");
+	L.push(`Enabled: ${p.recovery?.enabled ? "yes" : "no"}. At most ${p.recovery?.max_retries_per_task} recovery attempts per task.`);
+	L.push("");
+	L.push(`- Per-kind caps: tool-call errors ${p.recovery?.tool_call_error_max_retries ?? p.recovery?.max_retries_per_task}, stream aborts ${p.recovery?.stream_abort_max_retries ?? p.recovery?.max_retries_per_task}, channel leaks ${p.recovery?.channel_leak_max_retries ?? p.recovery?.max_retries_per_task}.`);
+	L.push(`- At most ${p.recovery?.max_consecutive_retries ?? 0} recoveries in a row with no good call between (0 = no limit).`);
+	L.push("");
+	L.push(`- Retry an invalid tool call (bad JSON or schema): **${p.recovery?.tool_call_error_retry ? "yes" : "no"}**`);
+	L.push(`- Retry a dropped or aborted stream: **${p.recovery?.stream_abort_retry ? "yes" : "no"}**`);
+	L.push("");
+	L.push("A recovery appends one new message with the provider's own error text and asks for one more attempt. It never edits the request prefix, and it is bounded per task. A stop with no error text (for example a user abort) is never recovered.");
+	L.push("");
+
 	L.push("## Engines");
 	L.push("");
 	L.push(`Active: \`${p.engines.active}\`. Available: ${p.engines.available.map((e) => `\`${e}\``).join(", ")}.`);
@@ -155,7 +203,7 @@ function render(p: Policy): string {
 	L.push(`- \`rules\` (no LLM): default tier \`${p.engines.rules.default_tier}\`.`);
 	L.push(`  - reads as high-risk: ${(p.engines.rules.strong_keywords ?? []).map((k) => `\`${k}\``).join(", ")}`);
 	L.push(`  - reads as low-risk: ${(p.engines.rules.cheap_keywords ?? []).map((k) => `\`${k}\``).join(", ")}`);
-	L.push(`- \`hosted\`: enabled ${p.engines.hosted.enabled ? "yes" : "no"}, model ${p.engines.hosted.model ?? "not configured"} (Phase 6).`);
+	L.push(`- \`hosted\` (Jev via OpenRouter decisions API): enabled ${p.engines.hosted.enabled ? "yes" : "no"}, model ${p.engines.hosted.model ?? "not configured"}, provider \`${p.engines.hosted.provider}\`, mode \`${p.engines.hosted.mode ?? "shadow"}\`, timeout ${p.engines.hosted.timeout_ms ?? "?"} ms, state max ${p.engines.hosted.state_max_chars ?? "?"} chars, sensitive threshold ${p.engines.hosted.sensitive_threshold ?? "?"}, multi-step threshold ${p.engines.hosted.multi_step_threshold ?? "?"}. In shadow mode Jev only records what it would pick and the rules engine still suggests; on any Jev failure the rules engine covers and the failure is traced.`);
 	L.push("");
 
 	return L.join("\n") + "\n";

@@ -61,6 +61,13 @@ function minimalSrc(opts: { modelTier?: string; floorTier?: string | null; engin
 		"  on_persistent_failure:",
 		"    floored_path: stop_task",
 		"    non_floored_path: temporary_downgrade",
+		"context_guard:",
+		"  enabled: true",
+		"  tool_result_limit_tokens: 2000",
+		"  wait_for_window: true",
+		"recovery:",
+		"  enabled: true",
+		"  max_retries_per_task: 2",
 		"engines:",
 		`  active: ${engineActive}`,
 		"  available:",
@@ -75,12 +82,12 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.5.0");
-	assert.deepEqual(p.tiers, ["cheap", "strong"], "mid is gone: its only model is disabled");
+	assert.equal(p.policy_version, "0.24.0");
+	assert.deepEqual(p.tiers, ["cheap", "strong"], "two tiers only: confirmed enough, Groq pool");
 	assert.equal(p.models.length, 2, "disabled models are not routing targets");
 	assert.equal(p.disabled_models.length, 1);
-	assert.equal(p.disabled_models[0].name, "mid");
-	assert.match(p.disabled_models[0].disabled_reason ?? "", /429/);
+	assert.equal(p.disabled_models[0].name, "groq-mid");
+	assert.match(p.disabled_models[0].disabled_reason ?? "", /two-tier/);
 	assert.equal(p.effort.mode, "never_change");
 });
 

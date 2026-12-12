@@ -132,3 +132,58 @@ test("a zero threshold disables that signal rather than firing constantly", () =
 	s.recordCommand(false);
 	assert.deepEqual(s.summary().hysteresisMet, []);
 });
+
+// E15: with policy.progress.require_edit_or_test on, reading is not progress.
+const W = { ...T };
+
+test("with requireEditOrTest, read-only turns are not clean turns", () => {
+	const s = new Signals(W, { requireEditOrTest: true });
+	s.endTurn(true);
+	s.endTurn(true);
+	s.endTurn(true);
+	assert.equal(s.summary().cleanTurns, 0, "no edit yet: a cheap model has not earned a step-down");
+});
+
+test("with requireEditOrTest, four read-only turns fire turns_without_progress", () => {
+	// Measured 2026-12-12: 19 successful reads, no edit, and the counter stayed
+	// at 0, so the stuck-agent step-up never fired.
+	const s = new Signals(W, { requireEditOrTest: true });
+	for (let i = 0; i < 4; i++) s.endTurn(true);
+	assert.deepEqual(s.summary().hysteresisMet, ["turns_without_progress"]);
+	assert.equal(s.summary().turnsWithRealWork, 0);
+});
+
+test("with requireEditOrTest, an edit makes the turn real progress and clean again", () => {
+	const s = new Signals(W, { requireEditOrTest: true });
+	s.endTurn(true);
+	s.endTurn(true);
+	assert.equal(s.summary().cleanTurns, 0);
+	s.recordEdit("parser.py");
+	s.endTurn(true);
+	assert.equal(s.summary().counters.turnsWithoutProgress, 0, "the edit is progress");
+	assert.equal(s.summary().cleanTurns, 1, "work has been shown, so clean turns count now");
+	s.endTurn(true);
+	assert.equal(s.summary().cleanTurns, 2);
+});
+
+test("with requireEditOrTest, a test run also counts as progress", () => {
+	const s = new Signals(W, { requireEditOrTest: true });
+	s.recordTestRun(false);
+	s.endTurn(true);
+	assert.equal(s.summary().counters.turnsWithoutProgress, 0);
+});
+
+test("with requireEditOrTest, a file change through bash counts, without touching same_file_edits", () => {
+	const s = new Signals(W, { requireEditOrTest: true });
+	s.recordFileChange();
+	s.endTurn(true);
+	assert.equal(s.summary().counters.turnsWithoutProgress, 0);
+	assert.equal(s.summary().counters.maxEditsToOneFile, 0, "no path known, so the per-file rule stays untouched");
+});
+
+test("without requireEditOrTest the old meaning of progress still applies", () => {
+	const s = new Signals(W);
+	s.endTurn(true);
+	assert.equal(s.summary().cleanTurns, 1);
+	assert.equal(s.summary().counters.turnsWithoutProgress, 0);
+});

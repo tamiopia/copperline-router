@@ -22,6 +22,9 @@ export interface PolicyModel {
 	supports_effort: boolean;
 	context_tokens: number;
 	max_output_tokens: number;
+	/** Free-plan caps from policy.yaml; null when the model declares none. */
+	tokens_per_minute?: number | null;
+	requests_per_minute?: number | null;
 	price_basis: string;
 	price_stand_in_for: string | null;
 	input_usd_per_mtok: number;
@@ -51,6 +54,8 @@ export interface Policy {
 	policy_version: string;
 	tiers: string[];
 	providers: Record<string, ProviderPolicy>;
+	/** "Only these tools exist" line in the system prompt (Fix, 0.22.0). */
+	tool_list_line?: { enabled?: boolean; text?: string };
 	models: PolicyModel[];
 	/** Declared but disabled, kept for POLICY.md and for re-enabling. */
 	disabled_models: PolicyModel[];
@@ -98,6 +103,8 @@ export interface Policy {
 		latency_target_enforced: boolean;
 	};
 	effort: { mode: string };
+	/** What counts as progress for step-down clean turns and turns_without_progress. */
+	progress: { require_edit_or_test: boolean };
 	context_integrity: {
 		edit_request_prefix: boolean;
 		edit_system_prompt: boolean;
@@ -115,11 +122,62 @@ export interface Policy {
 		temporary_downgrade: { counts_as_switch: boolean; restore_when_available: boolean };
 		trace_fields: string[];
 	};
+	/** Guard against a request that exceeds a per-minute token limit (see policy.yaml). */
+	context_guard: {
+		enabled: boolean;
+		/** Share (0..1) of the model's per-minute token limit allowed to one tool result (E21). */
+		tool_result_limit_share?: number;
+		/** Cut note shown when a result is capped; `{before}`/`{limit}` filled at runtime. */
+		tool_result_truncated_note?: string;
+		tool_result_min_tokens: number;
+		estimate_chars_per_token: number;
+		headroom_tokens: number;
+		wait_for_window: boolean;
+		command_timeout_s: number;
+	};
+	/** Recovery from harness-level stops that are not task results (E12). */
+	recovery: {
+		enabled: boolean;
+		max_retries_per_task: number;
+		tool_call_error_max_retries?: number;
+		stream_abort_max_retries?: number;
+		channel_leak_max_retries?: number;
+		max_consecutive_retries?: number;
+		tool_call_error_retry: boolean;
+		stream_abort_retry: boolean;
+		tool_call_error_prompt: string;
+		stream_abort_prompt: string;
+		/** Absent means channel leaks are not recovered. */
+		channel_leak_retry?: boolean;
+		/** Prompt head for channel leaks; `{tool}` names the intended tool. */
+		channel_leak_prompt?: string;
+		/** Prompt head for an unknown tool name; `{tool}`/`{tools}` filled at runtime. */
+		unknown_tool_prompt?: string;
+		/** Built-in Pi tools enabled at session start (E20); absent = defaults only. */
+		extra_builtin_tools?: string[];
+		/** grep/find system fallback when rg/fd are missing (Fix A, 0.20.0); absent = on. */
+		search_fallback_enabled?: boolean;
+		/** py_compile syntax check after .py edits (Fix 1, 0.21.0); absent = on. */
+		syntax_check_enabled?: boolean;
+		/** One reminder before the run ends (Fix 2, 0.24.0). */
+		finish_reminder_enabled?: boolean;
+		finish_reminder_syntax_text?: string;
+		finish_reminder_tests_text?: string;
+	};
 	engines: {
 		active: string;
 		available: string[];
 		rules: { strong_keywords: string[]; cheap_keywords: string[]; default_tier: string };
-		hosted: { enabled: boolean; model: string | null; provider: string };
+		hosted: {
+			enabled: boolean;
+			model: string | null;
+			provider: string;
+			mode: string | null;
+			timeout_ms: number | null;
+			state_max_chars: number | null;
+			sensitive_threshold: number | null;
+			multi_step_threshold: number | null;
+		};
 	};
 }
 
@@ -203,6 +261,10 @@ export function loadPolicyFromString(src: string): Policy {
 			throw new Error(`policy: on_persistent_failure.${key} must be stop_task or temporary_downgrade, got "${v}"`);
 		}
 	}
+	must(root.context_guard as YamlValue, "context_guard");
+	// A recovery limit without a number would either never fire or never stop.
+	const rec = asRecord(must(root.recovery as YamlValue, "recovery"), "recovery");
+	must(rec.max_retries_per_task, "recovery.max_retries_per_task");
 	const limits = asRecord(must(root.limits as YamlValue, "limits"), "limits");
 	must(limits.cost_ceiling_usd_per_task, "limits.cost_ceiling_usd_per_task");
 	must(limits.latency_target_ms_per_call, "limits.latency_target_ms_per_call");
@@ -256,6 +318,7 @@ export const POLICY_KEYS_READ_BY_CODE: string[] = [
 	"limits.cost_ceiling_usd_per_task",
 	"limits.latency_target_ms_per_call",
 	"effort.mode",
+	"progress.require_edit_or_test",
 	"context_integrity.edit_request_prefix",
 	"provider_errors.max_retries",
 	"provider_errors.max_retry_window_s",
@@ -264,13 +327,48 @@ export const POLICY_KEYS_READ_BY_CODE: string[] = [
 	"provider_errors.temporary_downgrade.restore_when_available",
 	"provider_errors.honour_retry_after",
 	"provider_errors.fallback_min_tier",
-	"provider_errors.counts_as_switch",
+		"provider_errors.counts_as_switch",
+	"context_guard.enabled",
+		"context_guard.tool_result_limit_share",
+	"context_guard.tool_result_truncated_note",
+	"context_guard.tool_result_min_tokens",
+	"context_guard.estimate_chars_per_token",
+	"context_guard.headroom_tokens",
+	"context_guard.wait_for_window",
+	"context_guard.command_timeout_s",
+	"recovery.enabled",
+	"recovery.max_retries_per_task",
+	"recovery.tool_call_error_max_retries",
+	"recovery.stream_abort_max_retries",
+	"recovery.max_consecutive_retries",
+	"recovery.stream_abort_retry",
+	"recovery.tool_call_error_prompt",
+	"recovery.stream_abort_prompt",
+	"recovery.channel_leak_max_retries",
+	"recovery.channel_leak_retry",
+	"recovery.channel_leak_prompt",
+	"recovery.unknown_tool_prompt",
+	"recovery.extra_builtin_tools",
+	"recovery.search_fallback_enabled",
+	"recovery.syntax_check_enabled",
+	"recovery.finish_reminder_enabled",
+	"recovery.finish_reminder_syntax_text",
+	"recovery.finish_reminder_tests_text",
+	"tool_list_line.enabled",
+	"tool_list_line.text",
 	"engines.active",
 	"engines.available",
 	"engines.rules.default_tier",
 	"engines.rules.strong_keywords",
 	"engines.rules.cheap_keywords",
 	"engines.hosted.enabled",
+	"engines.hosted.model",
+	"engines.hosted.provider",
+	"engines.hosted.mode",
+	"engines.hosted.timeout_ms",
+	"engines.hosted.state_max_chars",
+	"engines.hosted.sensitive_threshold",
+	"engines.hosted.multi_step_threshold",
 ];
 
 export function tierIndex(policy: Policy, tier: string): number {

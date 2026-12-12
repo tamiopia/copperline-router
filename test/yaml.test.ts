@@ -79,17 +79,20 @@ test("rejects duplicate keys", () => {
 test("parses the real policy/policy.yaml", () => {
 	const src = readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8");
 	const p = parseYaml(src) as any;
-	assert.equal(p.policy_version, "0.5.0");
+	assert.equal(p.policy_version, "0.24.0");
 	assert.deepEqual(p.tiers, ["cheap", "strong"]);
 	assert.equal(p.models.length, 3, "raw YAML keeps the disabled model as a record");
-	assert.equal(p.models[2].id, "nvidia/nemotron-3-ultra-550b-a55b:free");
-	assert.equal(p.models[2].input_usd_per_mtok, 0.25);
+	assert.equal(p.models[0].id, "openai/gpt-oss-20b");
+	assert.equal(p.models[1].id, "openai/gpt-oss-120b");
+	assert.equal(p.models[1].input_usd_per_mtok, 0.33);
 	assert.equal(p.providers.openrouter.cache_ttl_s, 300);
 	assert.equal(p.floors[0].path_glob, "payments/**");
 	assert.equal(p.step_up.hysteresis.failed_commands_in_a_row, 2);
 	assert.deepEqual(p.step_up.immediate, ["invalid_tool_call", "broken_output_format"]);
 	assert.equal(p.effort.mode, "never_change");
 	assert.equal(p.context_integrity.edit_request_prefix, false);
-	assert.equal(p.engines.active, "rules");
-	assert.equal(p.engines.hosted.model, null);
+	assert.equal(p.engines.active, "hosted");
+	assert.equal(p.engines.hosted.model, "typesafe/jev-1.14");
+	assert.equal(p.engines.hosted.provider, "openrouter");
+	assert.equal(p.engines.hosted.mode, "shadow");
 });
