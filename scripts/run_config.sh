@@ -9,6 +9,7 @@
 #   A     pinned strong model, routing OFF
 #   B     pinned cheap model,  routing OFF
 #   Best  routing ON
+#   BestCheap routing ON, starts on cheap (tuning proof only)
 #
 # "Routing off" keeps the plugin LOADED and logging, and only stops it deciding:
 # it pins one model and never calls setModel. That matters for comparability --
@@ -35,7 +36,7 @@ CONFIG="${1:-}"
 IDS_FILE="${2:-}"
 
 if [[ -z "$CONFIG" || -z "$IDS_FILE" ]]; then
-  echo "usage: $0 <A|B|Best> <ids-file>" >&2
+  echo "usage: $0 <A|B|Best|BestCheap> <ids-file>" >&2
   exit 2
 fi
 if [[ ! -f "$IDS_FILE" ]]; then
@@ -53,27 +54,36 @@ esac
 PI_VERSION="1.8.0"
 HARBOR_EXPECTED="0.28.0"
 
-STRONG_MODEL="openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
-CHEAP_MODEL="openrouter/liquid/lfm-3-1.7b:free"
+# Strong model (policy 0.16.0): Groq gpt-oss-120b, restored from the 0.8.0 pool.
+# Owner decision 2026-12-12: prove the Groq strong model on tuning tasks before
+# moving on. Developer plan: 1,000 RPM, 500,000 RPD, 250,000 TPM, no 50/day cap.
+STRONG_MODEL="groq/openai/gpt-oss-120b"
+CHEAP_MODEL="groq/openai/gpt-oss-20b"
 MAX_TURNS="${MAX_TURNS:-20}"
 
 # Tuning runs are quarantined by destination, not by good intentions.
 if [[ "$IDS_FILE" == *tuning* || "$IDS_FILE" == observations/* ]]; then
-  OUT_DIR="${REPO_ROOT}/runs/tuning/${CONFIG}"
+  OUT_DIR="${REPO_HOST}/runs/tuning/${CONFIG}"
   echo "NOTE: ids file looks like a tuning list; writing to runs/tuning/ so it cannot reach RESULTS.md" >&2
 else
-  OUT_DIR="${REPO_ROOT}/runs/${CONFIG}"
+  OUT_DIR="${REPO_HOST}/runs/${CONFIG}"
 fi
 
 case "$CONFIG" in
   A)    MODEL="$STRONG_MODEL"; ROUTING="off" ;;
   B)    MODEL="$CHEAP_MODEL";  ROUTING="off" ;;
   Best) MODEL="$STRONG_MODEL"; ROUTING="on"  ;;
-  *) echo "ERROR: unknown config '$CONFIG' (expected A, B or Best)" >&2; exit 2 ;;
+  BestCheap) MODEL="$CHEAP_MODEL"; ROUTING="on" ;;
+  *) echo "ERROR: unknown config '$CONFIG' (expected A, B, Best or BestCheap)" >&2; exit 2 ;;
 esac
+# BestCheap is a tuning proof only: routing ON but the session starts on the
+# cheap model, so a step-up switch to strong can be observed mid-run. A normal
+# Best run starts on strong, where a step-up has nowhere to go. Never use
+# BestCheap for held-out scoring; its output under runs/tuning cannot reach
+# RESULTS.md, and TRACE_DIR follows the config name like the others.
 
 if [[ ! -f "${REPO_ROOT}/.env" ]]; then
-  echo "ERROR: ${REPO_ROOT}/.env not found; Harbor needs OPENROUTER_API_KEY" >&2
+  echo "ERROR: ${REPO_ROOT}/.env not found; Harbor needs GROQ_API_KEY (cheap tier) and OPENROUTER_API_KEY (strong tier, and the Jev shadow engine)" >&2
   exit 1
 fi
 set -a; . "${REPO_ROOT}/.env"; set +a
@@ -89,7 +99,8 @@ fi
 # observations/E5-harbor-load.md for why (a 360 s install timeout).
 VENDOR="${REPO_HOST}/vendor"
 TRACE_DIR="${REPO_HOST}/traces/harbor/${CONFIG}"
-mkdir -p "${REPO_ROOT}/traces/harbor/${CONFIG}" "${OUT_DIR}"
+mkdir -p "${REPO_ROOT}/traces/harbor/${CONFIG}" "${REPO_ROOT}/runs/tuning/${CONFIG}" 2>/dev/null || true
+mkdir -p "${REPO_HOST}/runs/tuning/${CONFIG}" "${REPO_HOST}/runs/${CONFIG}" 2>/dev/null || true
 
 if [[ ! -d "${REPO_ROOT}/vendor/linux-x64" ]]; then
   echo "ERROR: ${REPO_ROOT}/vendor/linux-x64 missing. Run scripts/build_toolchain.sh first." >&2
@@ -106,7 +117,24 @@ MOUNTS="[{\"type\":\"bind\",\"source\":\"${VENDOR}/linux-x64\",\"target\":\"/opt
 
 # No --ak version: the toolchain is mounted, so Harbor installs nothing.
 AK=(--ak skip_install=true --ak "max_turns=${MAX_TURNS}")
+# The agent starts in `/`. Harbor names the task bundle only in its own prompt,
+# so the model had no path to the code: run 2026-12-12__07-46-32 listed `/`,
+# hit the command timeout, and answered without an edit (E13). One line here
+# fixes it. It is a fixed prefix, so it costs no cache on later calls.
 AE=(--ae "COPPERLINE_TRACE_DIR=/harbor-traces")
+EXTRA_INSTRUCTION="The code for this task is at /testbed. Start there."
+
+# Provider keys must reach the agent process inside the container. Loading
+# .env into this shell does not pass them: Harbor only reads its own env file
+# or its inference settings. Without this the run dies with "No API key found
+# for groq" before the first call (observed 2026-12-11, live test 2).
+# --ae values are passed to the agent only; they never land in traces.
+if [[ -n "${GROQ_API_KEY:-}" ]]; then
+  AE+=(--ae "GROQ_API_KEY=${GROQ_API_KEY}")
+fi
+if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
+  AE+=(--ae "OPENROUTER_API_KEY=${OPENROUTER_API_KEY}")
+fi
 
 # Routing off: plugin loaded, same logging, pinned, never calls setModel.
 if [[ "$ROUTING" == "off" ]]; then
@@ -134,6 +162,7 @@ for ID in "${IDS[@]}"; do
   if ! harbor run -t "$ID" -a pi -m "$MODEL" \
       "${AK[@]}" "${AE[@]}" \
       --mounts "$MOUNTS" \
+      --extra-instruction "$EXTRA_INSTRUCTION" \
       -o "$OUT_DIR"; then
     echo "FAILED: ${ID}" >&2
     FAILED=$((FAILED + 1))

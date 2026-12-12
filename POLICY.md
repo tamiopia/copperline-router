@@ -2,7 +2,7 @@
 
 **Generated from `policy/policy.yaml` by `scripts/gen_policy_md.ts`. Do not edit by hand.**
 
-Policy version: `0.24.0`
+Policy version: `0.25.0`
 
 This is the readable view of the rules the running plugin obeys. The code
 reads the YAML at runtime, so if this document and the router ever disagree,
@@ -101,8 +101,11 @@ Mode: `never_change`. The router changes the model only. On some providers an ef
 ## Context integrity
 
 - edit request prefix: **no**
-- edit system prompt: **no**
+- edit request prefix after first call: **no**
+- edit system prompt once before first call: **yes**
 - edit tool list: **no**
+- edit tool list after first call: **no**
+- append messages at end only: **yes**
 - edit earlier messages: **no**
 - subtask fresh context allowed: **yes**
 

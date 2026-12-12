@@ -4,11 +4,17 @@
  * This file only WIRES Pi's hooks to the router core (src/router.ts). The
  * decision logic lives there so it can be unit-tested without Pi.
  *
- * Context integrity (CLAUDE.md #6): every handler here is read-only with
- * respect to the request. `before_provider_request` and `turn_end` return
- * `undefined`, which Pi defines as "leave it unchanged". Nothing touches the
- * system prompt, the tool list or earlier messages, because any front-of-
- * request change is a cache miss on every subsequent call.
+ * Context integrity (CLAUDE.md #6, corrected 0.25.0 after the Week Final
+ * review): the router never edits the request prefix, the tool list or an
+ * earlier message after the first call, because any front-of-request change
+ * is a cache miss on every later call. Two declared exceptions live in
+ * policy.context_integrity and are traced: (1) ONE tool-list line appended
+ * to the system prompt before the first call (policy 0.22.0) — same bytes
+ * on every call of the run, so the cache is paid once, before any prefix
+ * exists; (2) NEW messages appended at the END of the conversation (recovery,
+ * syntax-check notes, the finish reminder) — earlier bytes are untouched.
+ * Level-2 sub-tasks (src/subtask.ts) build a FRESH context from a written
+ * spec and never edit the parent request at all.
  *
  * Decision timing (E4): decisions are made BETWEEN calls, from the outcome of
  * the call that just finished, and applied with `pi.setModel` so they take
@@ -1021,12 +1027,53 @@ export default async function (pi: any) {
 	});
 
 	pi.registerCommand("route", {
-		description: "Explain recent routing decisions; /route off pins one model",
+		description: "Explain recent routing decisions; /route off pins one model; /route subtask <goal> starts a fresh-context sub-task",
 		handler: async (args: string, ctx: any) => {
-			const arg = (args ?? "").trim().toLowerCase();
+			const arg = (args ?? "").trim();
+			const lower = arg.toLowerCase();
 
-			if (arg === "off" || arg.startsWith("off ")) {
-				const requested = arg.split(/\s+/)[1];
+			// Level-2 routing (0.25.0): /route subtask <goal text>
+			// Builds a fresh-context spec (src/subtask.ts), resets the signal
+			// counters, scopes floors to the spec's files, and runs the same
+			// decision path with newSubtask: true. The outcome (model,
+			// priced cold-cache switch, spec text) is traced as
+			// level: "subtask" and shown to the user. The parent request is
+			// never edited; the spec becomes the sub-task's OWN starting
+			// context in a new session.
+			if (lower === "subtask" || lower.startsWith("subtask ")) {
+				const goal = arg.slice("subtask".length).trim();
+				if (!goal) {
+					ctx?.ui?.notify?.("Usage: /route subtask <goal> — the goal becomes the sub-task spec. Files in scope come from what this session has touched.", "error");
+					return;
+				}
+				try {
+					const started = router.startSubtask({
+						goal,
+						filesInScope: router.stats().touchedPaths,
+						constraints: [],
+						parentLearned: [],
+					});
+					if (!started) {
+						ctx?.ui?.notify?.("Routing is OFF (pinned). The sub-task spec was not applied; unpin with /route on first.", "error");
+						return;
+					}
+					// Apply the sub-task model now. The spec text is the new
+					// context's first content; it is NOT inserted into the
+					// live parent request.
+					await applyDecision(ctx, { newSubtask: true });
+					ctx?.ui?.notify?.(
+						`Sub-task started (fresh context, level: subtask). Model: ${started.startModel ?? router.currentModel ?? "?"}. Rule: ${started.decision.rule_fired}. Switch priced cold (new prefix). Spec:\n${started.startContext}`,
+						"info",
+					);
+				} catch (err) {
+					ctx?.ui?.notify?.(`Sub-task not started: ${err instanceof Error ? err.message : String(err)}`, "error");
+				}
+				return;
+			}
+
+			const argLower = lower;
+			if (argLower === "off" || argLower.startsWith("off ")) {
+				const requested = argLower.split(/\s+/)[1];
 				const pinName = requested ?? router.currentModel ?? modelForTier(policy, "strong").name;
 				try {
 					router.pin(pinName);
@@ -1041,13 +1088,13 @@ export default async function (pi: any) {
 				return;
 			}
 
-			if (arg === "on") {
+			if (argLower === "on") {
 				router.unpin();
 				ctx?.ui?.notify?.("Routing ON.", "info");
 				return;
 			}
 
-			if (arg === "receipt") {
+			if (argLower === "receipt") {
 				ctx?.ui?.notify?.(receipt({ policy, records: trace.all(), usage: router.stats().usage, latenciesMs: router.stats().latenciesMs, counterfactualModel: modelForTier(policy, "strong").name }), "info");
 				return;
 			}

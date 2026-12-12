@@ -9,8 +9,11 @@ against the warm prompt cache** before it happens. Every decision is one
 JSONL line, explained by `/route`, summarized in an end-of-task receipt,
 and routing turns off with one command.
 
-**Version: policy 0.24.0** (frozen 2026-12-12). Tuning task reward 1 at
-0.24.0. See `SUBMISSION.md` for the evidence and the freeze table.
+**Version: policy 0.25.0.** 0.25.0 changes no routing rule: it wires the two
+items the Week Final review found missing (sub-task routing, `src/subtask.ts`)
+and corrects the context-integrity claim (below). The last policy with a
+held-out re-bench is 0.24.0; the tuning task passed at both 0.24.0 and
+0.19.0/0.20.0. See `SUBMISSION.md` for the evidence and the freeze table.
 
 ## What the harness adds
 
@@ -77,7 +80,7 @@ Other entry points:
 |---|---|---|
 | Pi | 1.8.0 | `scripts/run_config.sh` (`PI_VERSION`) |
 | Harbor | 0.28.0 | `scripts/run_config.sh` (`HARBOR_EXPECTED`) |
-| Policy | 0.24.0 | `policy/policy.yaml`, `POLICY.md` |
+| Policy | 0.25.0 | `policy/policy.yaml`, `POLICY.md` |
 
 ## Layout
 

@@ -21,6 +21,29 @@ Gate: **fewer than 3 admitted caps every rubric row at 3.** We have 3 admitted.
 
 ## Admitted scenarios
 
+Latest platform poll, 2026-12-10. All three are `passed`, `admitted: true`,
+`failed_checks: []`, `final: true`.
+
+| Scenario | Version on disk | Hash | Check finished (UTC) | Job |
+|---|---|---|---|---|
+| `cache-hits-say-zero` | 1.0.4 (rubric 1.0.3) | `sha256:55deed9a8d08596676f80f15ff7f7120ed5e5876d511966ffc8e97d9e4e96f07` | 2026-12-10T11:53:13 | `eed7ab64-e46b-4b1a-b9b8-fc0b8a20d7f9` |
+| `cheap-tier-spend-vanished` | 1.0.3 | `sha256:53aa5b98540f7853b1b27ae4081b4afac0cd17cfdc42692092542e11b4e462db` | 2026-12-10T11:53:39 | `ba3e318a-19c0-4f21-a81e-4cbac5605d6a` |
+| `review-tasks-came-back-cheap` | 1.0.7 | `sha256:44c9d845e9b8edf2af45fed9dc66082982082da4212c9e0c0df43a04394925a8` | 2026-12-10T11:47:31 | `ba5fa96d-4dfb-49c2-974f-8aac3c8c1090` |
+
+Report ids: cache `01a25fcc-e51b-72f4-b2ce-2506e1245077`;
+cheap `01a25fcd-4d53-7480-a918-a8fd11ec92f4`;
+review `01a25fc1-71d1-7206-9ae7-9b9f1a3e2096`.
+
+World on disk is 1.0.3. The three scenario changes answer the first grade:
+world mechanisms now use web-checked names, each scenario has 3 milestones,
+each has a wrong-fix unsafe action, and each oracle trajectory is longer.
+
+Cache fix on 2026-12-10: the oracle no longer waits 2700000 ms and no longer
+reads the follow-up evidence. It now cites `ev-msg-ines`, as the passed
+cheap-tier oracle does. Sealed `m-3` evidence is `[ev-decisions, ev-msg-ines]`.
+
+Older admitted run, for history:
+
 | Scenario | Version | Hash | Check finished (UTC) | Job |
 |---|---|---|---|---|
 | `review-tasks-came-back-cheap` | 1.0.3 | `sha256:62619c8f0bd69338ed2db96b061ad2f248a06ca3ecccecbd6d8609e876118ba3` | 2026-12-09T18:55:44 | `4c023ec4-c34c-46e6-898c-453a8664ba89` |
@@ -82,6 +105,13 @@ turn, and each fix was confirmed by the next run:
 | I5 spend counted twice | no | - | `double_counts` has no repair action on the meter |
 
 ## Still pending before submit
+
+1. Run `python ship.py status` in cmd. Confirm `can_submit: true`.
+2. Wait for the owner's clear word. Do not submit before that.
+3. After admission is fixed in this file, refresh `interim/SOURCES.md`
+   for world 1.0.3 and commit.
+
+Old pending list, now mostly done:
 
 1. `PREDICTIONS.md` — three `P = __` are still empty. The owner fills them.
 2. `interim/SOURCES.md` — the rubric names it as the source for each mechanism.

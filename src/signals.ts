@@ -24,6 +24,8 @@ export interface SignalSummary {
 	/** Hysteresis conditions whose thresholds are currently met. */
 	hysteresisMet: string[];
 	cleanTurns: number;
+	/** Turns that changed code or ran the tests (see requireEditOrTest). */
+	turnsWithRealWork: number;
 	counters: {
 		failedCommandsInARow: number;
 		failingTestRunsInARow: number;
@@ -41,14 +43,28 @@ export class Signals {
 	private immediate = new Set<string>();
 	/** Any failure seen during the current turn, used to judge turn cleanliness. */
 	private turnHadFailure = false;
+	/** An edit landed during the current turn (any tool, any path). */
+	private turnHadEdit = false;
+	/** The tests were run during the current turn. */
+	private turnHadTestRun = false;
+	/** Edits and test runs seen on this task, for the "no evidence yet" rule. */
+	private editsTotal = 0;
+	private testRunsTotal = 0;
+	private turnsWithRealWork = 0;
 
 	// Declared explicitly rather than as a constructor parameter property:
 	// Node's --experimental-strip-types runs in strip-only mode and rejects
 	// those, and the extension must load without a build step.
 	private thresholds: SignalThresholds;
+	/**
+	 * When true, only an edit or a test run counts as progress. Reading files
+	 * and grepping is investigation, not progress (policy.progress).
+	 */
+	private requireEditOrTest: boolean;
 
-	constructor(thresholds: SignalThresholds) {
+	constructor(thresholds: SignalThresholds, opts: { requireEditOrTest?: boolean } = {}) {
 		this.thresholds = thresholds;
+		this.requireEditOrTest = opts.requireEditOrTest === true;
 	}
 
 	recordCommand(ok: boolean): void {
@@ -61,6 +77,8 @@ export class Signals {
 	}
 
 	recordTestRun(passed: boolean): void {
+		this.turnHadTestRun = true;
+		this.testRunsTotal++;
 		if (passed) {
 			this.failingTestRunsInARow = 0;
 		} else {
@@ -72,6 +90,18 @@ export class Signals {
 	recordEdit(path: string): void {
 		const key = path.replace(/\\/g, "/");
 		this.editCounts.set(key, (this.editCounts.get(key) ?? 0) + 1);
+		this.turnHadEdit = true;
+		this.editsTotal++;
+	}
+
+	/**
+	 * A file changed through bash (sed -i, a redirect, a patch) rather than the
+	 * edit tool. No path, so it must not count towards same_file_edits, but it
+	 * is still real work.
+	 */
+	recordFileChange(): void {
+		this.turnHadEdit = true;
+		this.editsTotal++;
 	}
 
 	recordInvalidToolCall(): void {
@@ -85,16 +115,36 @@ export class Signals {
 	}
 
 	/**
-	 * Close a turn. A turn is clean when nothing failed in it and it made
-	 * progress; only clean turns count towards a step-down.
+	 * Close a turn.
+	 *
+	 * `activity` is the harness view of the turn: it produced tokens and a tool
+	 * call worked. That is NOT the same as progress. Measured 2026-12-12
+	 * (`runs/tuning/Best/2026-12-12__13-06-55`): a run made 19 successful read
+	 * and grep calls and no code change at all. Counting that as progress let
+	 * the router step strong->cheap after 3 read-only turns, and kept
+	 * turns_without_progress at 0 in a run that never edited anything, so the
+	 * step-up that exists for a stuck agent never fired.
+	 *
+	 * With `requireEditOrTest` on (policy.progress), progress means an edit or
+	 * a test run, and a clean turn only starts counting once the task has shown
+	 * some real work.
 	 */
-	endTurn(progress: boolean): void {
-		if (progress) this.turnsWithoutProgress = 0;
+	endTurn(activity: boolean): void {
+		const realWork = this.turnHadEdit || this.turnHadTestRun;
+		const progressed = this.requireEditOrTest ? realWork : activity;
+		if (progressed) this.turnsWithoutProgress = 0;
 		else this.turnsWithoutProgress++;
+		if (realWork) this.turnsWithRealWork++;
 
-		if (this.turnHadFailure || !progress) this.cleanTurns = 0;
-		else this.cleanTurns++;
+		if (this.turnHadFailure || !activity) this.cleanTurns = 0;
+		else if (this.requireEditOrTest && this.editsTotal === 0 && this.testRunsTotal === 0) {
+			// No code change and no test run yet: nothing shows the task is
+			// going well, so a cheap model has not earned a step-down.
+			this.cleanTurns = 0;
+		} else this.cleanTurns++;
 		this.turnHadFailure = false;
+		this.turnHadEdit = false;
+		this.turnHadTestRun = false;
 	}
 
 	private maxEdits(): number {
@@ -114,6 +164,7 @@ export class Signals {
 			immediate: [...this.immediate],
 			hysteresisMet: met,
 			cleanTurns: this.cleanTurns,
+			turnsWithRealWork: this.turnsWithRealWork,
 			counters: {
 				failedCommandsInARow: this.failedCommandsInARow,
 				failingTestRunsInARow: this.failingTestRunsInARow,
@@ -136,5 +187,27 @@ export class Signals {
 	/** A step-down consumes its clean turns, so the next one must be earned. */
 	onStepDownApplied(): void {
 		this.cleanTurns = 0;
+	}
+
+	/**
+	 * Fresh counters for a fresh context (level-2 routing, src/subtask.ts).
+	 * A sub-task starts from its written spec, not from the parent's
+	 * failures, so the counters that argued for the parent's model must not
+	 * be inherited. Thresholds and the progress rule are session policy and
+	 * are kept; only the evidence resets.
+	 */
+	reset(): void {
+		this.failedCommandsInARow = 0;
+		this.failingTestRunsInARow = 0;
+		this.turnsWithoutProgress = 0;
+		this.cleanTurns = 0;
+		this.editCounts.clear();
+		this.immediate.clear();
+		this.turnHadFailure = false;
+		this.turnHadEdit = false;
+		this.turnHadTestRun = false;
+		this.editsTotal = 0;
+		this.testRunsTotal = 0;
+		this.turnsWithRealWork = 0;
 	}
 }

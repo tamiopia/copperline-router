@@ -79,7 +79,7 @@ test("rejects duplicate keys", () => {
 test("parses the real policy/policy.yaml", () => {
 	const src = readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8");
 	const p = parseYaml(src) as any;
-	assert.equal(p.policy_version, "0.24.0");
+	assert.equal(p.policy_version, "0.25.0");
 	assert.deepEqual(p.tiers, ["cheap", "strong"]);
 	assert.equal(p.models.length, 3, "raw YAML keeps the disabled model as a record");
 	assert.equal(p.models[0].id, "openai/gpt-oss-20b");

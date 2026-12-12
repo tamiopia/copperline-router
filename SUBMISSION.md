@@ -1,11 +1,30 @@
 # SUBMISSION
 
+> **Correction after the Week Final review (21/100 automated rubric):**
+> RESULTS.md, CLAIMS.md, FAILURES.md and MEMO.md existed in the working tree
+> but were never committed or pushed, and only the submission/0.24.0 branch
+> was pushed while the grader read the default branch. They are now committed
+> and on main. The review also found sub-task routing described but not
+> wired, and the second engine present in the tree but untracked. Both are
+> now in the repo: sub-task routing is wired (`src/subtask.ts`,
+> `Router.startSubtask`, `/route subtask`, traced `level: "subtask"`,
+> tested in `test/subtask.test.ts`) and the hosted engine
+> (`src/engines/hosted.ts`, Jev via OpenRouter, shadow mode) is committed.
+> The review was right that context IS altered in two declared places — one
+> tool-list line appended to the system prompt before the first call, and
+> new messages appended at the end (recovery, syntax notes, finish
+> reminder). The claim is corrected in `policy/policy.yaml`
+> (`context_integrity`), DESIGN.md and this file: after the first call the
+> prefix is never edited. No routing rule changed.
+
 Copperline Router — a model-routing plugin for the Pi coding agent, tuned
 for SWE-rebench tasks on Harbor with Groq `gpt-oss-120b`.
 Prepared 2026-12-12. Every figure comes from `runs/` or `traces/`; nothing
 is estimated by hand.
 
-**Frozen version: policy 0.24.0.** Tuning task reward 1 at 0.24.0
+**Frozen version: policy 0.25.0** (correction commit after the Week Final
+review; 0.24.0 remains the last re-benched version — the results below are
+0.24.0). Tuning task reward 1 at 0.24.0
 (`runs/tuning/Best/2026-12-12__20-37-25`). Commit `51c2d9d` on branch
 `submission/0.24.0`.
 

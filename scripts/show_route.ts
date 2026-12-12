@@ -9,7 +9,7 @@
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadPolicyFromString } from "../src/policy.ts";
+import { loadPolicyFromString, modelForTier } from "../src/policy.ts";
 import { receipt, routeExplanation } from "../src/commands.ts";
 import type { TraceRecord } from "../src/trace.ts";
 
@@ -33,4 +33,4 @@ const usage = records
 console.log("=== /route ===\n");
 console.log(routeExplanation(records, 5));
 console.log("\n=== /route receipt ===\n");
-console.log(receipt({ policy, records, usage, counterfactualModel: policy.models.at(-1)!.name }));
+console.log(receipt({ policy, records, usage, counterfactualModel: modelForTier(policy, "strong").name }));

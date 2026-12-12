@@ -15,7 +15,8 @@ from it. Nothing in TypeScript encodes a rule that is not in the YAML.
 index.ts     registers Pi hooks only; no decision logic
 router.ts    session state; runs engine -> cost -> policy -> trace
 policy.ts    loads/validates YAML; applyPolicy() is pure
-engines/     types.ts (interface), rules.ts (engine 1, no LLM)
+engines/     types.ts (interface), rules.ts (engine 1, no LLM),
+             hosted.ts (engine 2, Jev via OpenRouter; shadow first)
 signals.ts   counts in-run evidence; thresholds come from YAML
 cost.ts      stay vs switch, break-even, counterfactual
 trace.ts     JSONL writer, full schema
@@ -113,12 +114,26 @@ overstate warmth and skip switches we should take.
 
 | Level | When it decides | Context the work receives | What that costs |
 |---|---|---|---|
-| **1: per call** | at `turn_end`, applied via `setModel`, effective next call | the **whole existing conversation**, byte-identical to what the previous model saw. Nothing is added, removed or reordered. | the prefix is re-read on the new model. A **read** if that model served a call inside its TTL, otherwise a **write** at 1.25x. Output is priced at the new model's rate. Measured: a return read 1536 of 1597 tokens (E2). |
+| **1: per call** | at `turn_end`, applied via `setModel`, effective next call | the **whole existing conversation**. After the first call nothing in it is added, removed, reordered or edited (see the exception note below). | the prefix is re-read on the new model. A **read** if that model served a call inside its TTL, otherwise a **write** at 1.25x. Output is priced at the new model's rate. Measured: a return read 1536 of 1597 tokens (E2). |
 | **2: sub-task** | at a sub-task boundary | a **fresh context**: a written spec with goal, files in scope, constraints, and what the parent already learned. It does **not** inherit the parent transcript. | a full prefix **write** for the sub-task's own much smaller prefix, and nothing for the parent's — which is why a sub-task boundary is the cheapest moment to switch. The parent's cache is untouched and still warm when it resumes. |
 
 Level 2 is the only place the plugin composes prompt text, and it does so by
 building a new context rather than editing the current one — which is why it is
 not an exception to the no-prefix-edit rule.
+
+**Corrected in 0.25.0 after the Week Final review.** The earlier wording
+claimed the request is never altered. That was false as written. The precise
+rule, enforced in code and stated in `policy.yaml` (`context_integrity`):
+after the first call the prefix is never edited — no system-prompt change, no
+tool-list change, no earlier-message edit. One declared exception exists
+**before the first call only**: a single tool-list line appended to the system
+prompt (policy 0.22.0), built from the real request tools, the same bytes on
+every call, so the cache pays once before a prefix exists. Everything else
+(recovery prompts, syntax-check notes, the finish reminder) is a new message
+appended at the **end**; earlier bytes are untouched. Level 2 composes text
+only for a fresh context (`src/subtask.ts`), never for the live request — so
+future sub-task context is separated by construction: it is a new session's
+first content, and the parent session's bytes do not change.
 
 ## What a switch loses
 
@@ -241,9 +256,24 @@ The engine is deliberately allowed to suggest `cheap` for a floored path. The
 floor, not the engine, is the guard; keeping the suggestion honest is what lets
 `/route` show what the engine actually thought.
 
-Engine 2 (`hosted`) is Phase 6. The interface exists and `policy.engines`
-already names it; `active` must currently be `rules` and the code fails loudly
-rather than silently running a different engine than the policy names.
+Engine 2 (`hosted`) is built (Phase 6): TypeSafe Jev, called through
+OpenRouter's decisions API (`POST /api/alpha/decisions`). Jev does not write
+code; it answers two narrow questions with probabilities — is the task
+sensitive, and does it need more than one step. A broad "simple or complex?"
+question was measured to collapse (Google's test: almost everything routed
+to simple), so the questions stay atomic. The state Jev receives is bounded
+(task text truncated, touched paths capped, signal counters — never the
+conversation, never tool output), and the thresholds live in `policy.yaml`.
+
+Two modes. In **shadow** (the shipped setting) Jev records what it would pick
+in the trace (`engine_input.hosted_shadow`) and the rules engine still
+suggests, so decisions are unchanged and the shadow picks are the evidence
+for trusting Jev. In **active**, the last completed Jev pick is the
+suggestion. Either way the policy applies floors after the engine, and any
+Jev failure — no key, HTTP error, timeout, malformed answer — falls back to
+the rules engine and is traced, never silently swallowed. Engine 2 is the
+hosted contrast Engine 1 is measured against; swapping engines needs no
+policy-rule change, only `engines.active`.
 
 ## Known limits (see KNOWN_GAPS.md)
 

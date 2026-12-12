@@ -13,9 +13,11 @@
  */
 
 import { estimate, type CostEstimate } from "./cost.ts";
+import { HostedEngine } from "./engines/hosted.ts";
 import type { Engine } from "./engines/types.ts";
 import { applyPolicy, fallbackModel, modelByName, providerFailurePlan, type Decision, type Policy, type PolicyModel, type ProviderFailurePlan } from "./policy.ts";
 import { Signals } from "./signals.ts";
+import { forkSubtask, formatSubtaskSpec, type SubtaskSpec } from "./subtask.ts";
 import type { TraceProviderError, TraceRecord, TraceWriter } from "./trace.ts";
 
 export interface RouterOptions {
@@ -40,6 +42,8 @@ export interface CallUsage {
 export class Router {
 	readonly policy: Policy;
 	private engine: Engine;
+	/** The hosted engine when the policy selects it, for its trace info. */
+	private hosted: HostedEngine | null = null;
 	private trace: TraceWriter;
 	private nowMs: () => number;
 	private signals: Signals;
@@ -82,18 +86,29 @@ export class Router {
 	 */
 	private temporaryDowngradeFrom: string | null = null;
 
+	/** Scoped paths of the current sub-task, or null outside one (subtask.ts). */
+	private subtaskPaths: string[] | null = null;
+	/** How many sub-tasks this session has started. */
+	private subtaskCount = 0;
+
 	constructor(opts: RouterOptions) {
 		this.policy = opts.policy;
 		this.engine = opts.engine;
 		this.trace = opts.trace;
+		this.hosted = opts.engine instanceof HostedEngine ? opts.engine : null;
 		this.nowMs = opts.nowMs ?? (() => Date.now());
 		this.currentModelName = opts.startModel ?? null;
-		this.signals = new Signals({
-			failed_commands_in_a_row: this.policy.step_up.hysteresis?.failed_commands_in_a_row ?? 0,
-			failing_test_runs_in_a_row: this.policy.step_up.hysteresis?.failing_test_runs_in_a_row ?? 0,
-			same_file_edits: this.policy.step_up.hysteresis?.same_file_edits ?? 0,
-			turns_without_progress: this.policy.step_up.hysteresis?.turns_without_progress ?? 0,
-		});
+		this.signals = new Signals(
+			{
+				failed_commands_in_a_row: this.policy.step_up.hysteresis?.failed_commands_in_a_row ?? 0,
+				failing_test_runs_in_a_row: this.policy.step_up.hysteresis?.failing_test_runs_in_a_row ?? 0,
+				same_file_edits: this.policy.step_up.hysteresis?.same_file_edits ?? 0,
+				turns_without_progress: this.policy.step_up.hysteresis?.turns_without_progress ?? 0,
+			},
+			// Reading code is not progress: only an edit or a test run is
+			// (policy.progress.require_edit_or_test).
+			{ requireEditOrTest: this.policy.progress?.require_edit_or_test === true },
+		);
 	}
 
 	get currentModel(): string | null {
@@ -123,6 +138,51 @@ export class Router {
 
 	setTaskText(text: string): void {
 		this.taskText = text ?? "";
+	}
+
+	/**
+	 * Level-2 routing (src/subtask.ts): start a fresh-context sub-task.
+	 *
+	 * What happens, in order:
+	 *  1. The spec is validated and assembled as NEW text (formatSubtaskSpec).
+	 *     A spec with no goal throws before any state changes.
+	 *  2. Signal counters reset: the sub-task has not failed yet, so the
+	 *     parent's failures must not argue for its model.
+	 *  3. Touched paths are replaced by the spec's filesInScope, so floors
+	 *     are checked against what the sub-task may touch.
+	 *  4. The normal decision path runs with newSubtask: true. The estimate
+	 *     prices the switch as a cold-cache write for the sub-task's own
+	 *     prefix, and the trace record is `level: "subtask"`, so a sub-task
+	 *     decision can always be told apart from a per-call one.
+	 *
+	 * The parent context is never edited. The spec text is returned for the
+	 * caller (the /route subtask command) to use as the sub-task's starting
+	 * context in its own session; the parent's cache keeps its prefix.
+	 * Returns null when routing is off (pinned). Throws on an invalid spec.
+	 */
+	startSubtask(spec: SubtaskSpec): { startContext: string; startModel: string | null; scopedPaths: string[]; decision: Decision } | null {
+		if (this.policy.subtask?.enabled === false) throw new Error("subtask: level-2 routing is disabled in policy (subtask.enabled)");
+		const maxChars = spec.maxChars ?? this.policy.subtask?.spec_max_chars;
+		const startContext = formatSubtaskSpec(maxChars ? { ...spec, maxChars } : spec);
+		const scoped = forkSubtask(spec, null).scopedPaths;
+		this.subtaskCount++;
+		this.signals.reset();
+		this.touchedPaths = [...scoped];
+		this.subtaskPaths = scoped;
+		this.taskText = String(spec.goal ?? "");
+		const out = this.decideForNextCall({ newSubtask: true });
+		if (!out) return null;
+		return { startContext, startModel: out.decision.to_model, scopedPaths: scoped, decision: out.decision };
+	}
+
+	/** Paths the current sub-task may touch, or null outside a sub-task. */
+	get currentSubtaskPaths(): string[] | null {
+		return this.subtaskPaths ? [...this.subtaskPaths] : null;
+	}
+
+	/** How many sub-tasks this session has started. */
+	get subtasksStarted(): number {
+		return this.subtaskCount;
 	}
 
 	notePath(path: string): void {
@@ -355,6 +415,10 @@ export class Router {
 			callIndex: this.callIndex,
 			currentModel: this.currentModelName,
 		});
+		// Engine 2's own record (shadow pick, or the failure that made it fall
+		// back to rules). Read-once, so each Jev outcome is traced exactly once
+		// and never silently dropped. Null for the rules engine.
+		const hostedShadow = this.hosted ? this.hosted.shadowInfo() : null;
 
 		const candidate = modelByName(this.policy, suggestion.model);
 		const est = estimate(this.policy, {
@@ -389,10 +453,12 @@ export class Router {
 				immediate: signals.immediate,
 				hysteresis_met: signals.hysteresisMet,
 				clean_turns: signals.cleanTurns,
+				turns_with_real_work: signals.turnsWithRealWork,
 				expected_remaining_calls: this.expectedRemainingCalls(),
 				estimated_spend_usd: this.estimatedSpendUsd(),
 				cost_ceiling_usd: this.policy.limits?.cost_ceiling_usd_per_task ?? null,
 				calls_over_latency_target: this.callsOverLatencyTarget(),
+				hosted_shadow: hostedShadow,
 			},
 			engine_output: { model: suggestion.model, effort: suggestion.effort, confidence: suggestion.confidence, reason: suggestion.reason },
 			rule_fired: decision.rule_fired,
@@ -445,6 +511,11 @@ export class Router {
 		}
 
 		return { decision, estimate: est, record };
+	}
+
+	/** The engine in use. Tests and the smoke script inspect it. */
+	get activeEngine(): Engine {
+		return this.engine;
 	}
 
 	/** Model to move to after repeated provider failures. Not a switch. */

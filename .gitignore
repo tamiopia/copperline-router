@@ -38,3 +38,14 @@ traces/harbor/**/decisions.jsonl
 .DS_Store
 Thumbs.db
 *.swp
+
+# Prep / frame extracts / tool state — never part of the submission
+.omc/
+frame*.png
+viewer_*.html
+INTERVIEW-FINAL.md
+*_tmp.mjs
+scripts/rebench_rest.sh
+scripts/rebench_rest2.sh
+traces/harbor/
+runs/rebench-0.24.0/

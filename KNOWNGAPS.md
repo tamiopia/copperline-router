@@ -68,3 +68,31 @@ from the request, never typed in code. Whether this stops the behaviour is
 open until the A re-check shows a run with no invented tool calls.
 
 Evidence: `observations/heldout-B.md`, `observations/A-fix-log.md`.
+
+## G44 — Context claim was too broad (corrected 0.25.0, still open as a limit)
+
+The Week Final review found that the code alters context outside sub-tasks:
+one tool-list line appended to the system prompt before the first call
+(policy 0.22.0), and new messages appended at the end (recovery prompts,
+syntax-check notes on tool results, the finish reminder). The submitted
+claim "request context is never altered" was therefore false as written.
+
+Status: corrected, not removed. The rule now stated in
+`policy/policy.yaml` (`context_integrity`), DESIGN.md and CLAIMS.md (C2b):
+after the first call the prefix is never edited; the tool-list line is
+before-the-first-call only, same bytes on every call, traced; everything
+else appends at the end. The limit that remains: engineers who read the rule
+as "nothing is ever added" will still be surprised by the end-appended
+messages — each is traced, but a trace is not the same as no surprise.
+
+## G45 — Sub-task routing wired but not exercised live
+
+Level-2 routing existed as design, cost pricing and a trace level before
+0.25.0, but nothing called it: `decideForNextCall({ newSubtask: true })`
+had no caller and there was no spec builder. The Week Final review marked
+it "not wired".
+
+Status: wired in 0.25.0 (`src/subtask.ts`, `Router.startSubtask`,
+`/route subtask <goal>`, 5 tests in `test/subtask.test.ts`), but no live
+Harbor run has exercised a sub-task yet — the held-out runs predate it. A
+live sub-task run is still owed before claiming the level works end to end.

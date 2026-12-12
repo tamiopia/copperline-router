@@ -146,5 +146,5 @@ test("E21: the built-in note (no template) also names offset and limit", () => {
 test("E21: the real policy note names offset and limit", () => {
 	const p = realPolicy();
 	assert.ok((p.context_guard.tool_result_truncated_note ?? "").includes("offset and limit"));
-	assert.equal(p.policy_version, "0.24.0");
+	assert.equal(p.policy_version, "0.25.0");
 });

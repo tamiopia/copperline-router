@@ -10,7 +10,7 @@
 # rather than guessing, so keep this file to plain nested maps, lists of maps,
 # and simple scalars.
 
-policy_version: "0.24.0"
+policy_version: "0.25.0"
 
 # Tiers, ordered cheapest -> strongest. A "floor" names a minimum tier, and a
 # step-up/step-down moves by whole tiers along this list.
@@ -265,13 +265,41 @@ effort:
 # Context integrity (CLAUDE.md #6). Any change to the front of the request is a
 # cache miss on every subsequent call.
 context_integrity:
+  # Corrected in 0.25.0 after the Week Final review found the old claim
+  # false as written. The precise rule the code follows:
+  #  - After the first call, the request prefix is NEVER edited: no change
+  #    to the system prompt, the tool list or any earlier message. Any
+  #    front-of-request change is a cache miss on every later call.
+  #  - ONE declared exception, before the first call only: a single
+  #    tool-list line appended to the system prompt (tool_list_line,
+  #    0.22.0), built from the real request tools. It is the same bytes on
+  #    every call of the run, so the cache pays once, before a prefix
+  #    exists. It is traced (prompt:tool_list_line_added).
+  #  - Everything else is a NEW message appended at the END: recovery
+  #    prompts, syntax-check notes on the tool result, and the one finish
+  #    reminder. Earlier bytes are untouched, so the prefix cache holds.
+  #  - Sub-tasks (below) never edit this request at all: they assemble a
+  #    fresh context from a written spec in their own session.
   edit_request_prefix: false
-  edit_system_prompt: false
+  edit_request_prefix_after_first_call: false
+  edit_system_prompt_once_before_first_call: true
   edit_tool_list: false
+  edit_tool_list_after_first_call: false
+  append_messages_at_end_only: true
   edit_earlier_messages: false
   # Phase 6 sub-task specs assemble a FRESH context rather than editing this
   # one, which is why they are not an exception to the rule above.
   subtask_fresh_context_allowed: true
+# Level-2 routing (0.25.0): fresh-context sub-tasks. A sub-task starts from a
+# written spec (goal, files in scope, limits, what the parent learned) built
+# by src/subtask.ts, never from the parent transcript. The router resets its
+# signal counters, scopes floors to the spec files, and decides through the
+# same engine -> cost -> policy path with the switch priced as a cold-cache
+# write for the new prefix. Traced as level: "subtask". Started from
+# /route subtask <goal> (src/index.ts) or Router.startSubtask() in code.
+subtask:
+  enabled: true
+  spec_max_chars: 4000
 
 # Provider failures are not routing decisions (observations/E6, E1).
 provider_errors:

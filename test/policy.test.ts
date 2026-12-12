@@ -82,7 +82,7 @@ const eng = (model: string): EngineSuggestion => ({ model, effort: null, confide
 
 test("loads and validates the real policy file", () => {
 	const p = realPolicy();
-	assert.equal(p.policy_version, "0.24.0");
+	assert.equal(p.policy_version, "0.25.0");
 	assert.deepEqual(p.tiers, ["cheap", "strong"], "two tiers only: confirmed enough, Groq pool");
 	assert.equal(p.models.length, 2, "disabled models are not routing targets");
 	assert.equal(p.disabled_models.length, 1);

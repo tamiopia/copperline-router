@@ -106,11 +106,18 @@ export interface Policy {
 	/** What counts as progress for step-down clean turns and turns_without_progress. */
 	progress: { require_edit_or_test: boolean };
 	context_integrity: {
-		edit_request_prefix: boolean;
-		edit_system_prompt: boolean;
-		edit_tool_list: boolean;
+		edit_request_prefix_after_first_call: boolean;
+		edit_system_prompt_once_before_first_call: boolean;
+		edit_tool_list_after_first_call: boolean;
 		edit_earlier_messages: boolean;
+		append_messages_at_end_only: boolean;
 		subtask_fresh_context_allowed: boolean;
+	};
+	/** Level-2 routing: fresh-context sub-tasks (src/subtask.ts). */
+	subtask?: {
+		enabled?: boolean;
+		spec_max_chars?: number;
+		parent_learned_max_items?: number;
 	};
 	provider_errors: {
 		max_retries: number;
@@ -320,6 +327,12 @@ export const POLICY_KEYS_READ_BY_CODE: string[] = [
 	"effort.mode",
 	"progress.require_edit_or_test",
 	"context_integrity.edit_request_prefix",
+	"context_integrity.edit_request_prefix_after_first_call",
+	"context_integrity.edit_system_prompt_once_before_first_call",
+	"context_integrity.append_messages_at_end_only",
+	"context_integrity.subtask_fresh_context_allowed",
+	"subtask.enabled",
+	"subtask.spec_max_chars",
 	"provider_errors.max_retries",
 	"provider_errors.max_retry_window_s",
 	"provider_errors.on_persistent_failure.floored_path",

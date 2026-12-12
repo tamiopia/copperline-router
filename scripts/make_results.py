@@ -94,18 +94,39 @@ def summarise_config(config, prices, mult):
     passed = total = 0
     wall = []
     outcomes = {}
+    machine_failures = []
     for rp in results:
+        # Skip job-level result.json (runs/<cfg>/<timestamp>/result.json).
+        # Only trial-level files count. Trial files sit one level deeper.
+        rel_parts = os.path.relpath(rp, run_dir).split(os.sep)
+        if len(rel_parts) < 3:
+            continue
+        if os.path.exists(os.path.join(os.path.dirname(rp), "exception.txt")) and not os.path.exists(os.path.join(os.path.dirname(rp), "verifier", "reward.txt")):
+            try:
+                with open(rp, encoding="utf-8") as fh:
+                    _d = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                _d = {}
+            _task = _d.get("task_name") or os.path.basename(os.path.dirname(rp))
+            machine_failures.append((_task, rp))
+            continue
         try:
             with open(rp, encoding="utf-8") as fh:
                 d = json.load(fh)
         except (OSError, json.JSONDecodeError):
             continue
         vr = d.get("verifier_result") or {}
-        task = d.get("task_id") or d.get("task_name") or os.path.basename(os.path.dirname(rp))
+        task = d.get("task_name") or d.get("task_id") or os.path.basename(os.path.dirname(rp))
+        if isinstance(task, dict):
+            task = f"{task.get('org','')}/{task.get('name','')}".strip("/") or os.path.basename(os.path.dirname(rp))
         if not isinstance(vr, dict) or not vr:
+            machine_failures.append((task, rp))
             continue
         total += 1
-        ok = bool(vr.get("passed")) if "passed" in vr else (vr.get("reward") in (1, 1.0, True))
+        ok = bool(vr.get("passed")) if "passed" in vr else (
+            vr.get("reward") in (1, 1.0, True)
+            or (vr.get("rewards") or {}).get("reward") in (1, 1.0, True)
+        )
         passed += 1 if ok else 0
         outcomes[task] = ok
         for key in ("duration_s", "runtime_s", "wall_clock_s"):
@@ -172,6 +193,7 @@ def summarise_config(config, prices, mult):
         "mix": dict(mix),
         "has_traces": bool(traces),
         "has_results": bool(results),
+        "machine_failures": machine_failures,
     }
 
 
@@ -259,6 +281,39 @@ def render(summaries, basis):
             L.append("Best did not do worse than A on any shared task.")
     L.append("")
 
+    L.append("## Machine failures and reruns (grader rule, E11)")
+    L.append("")
+    L.append("Attempts with no verifier score are machine failures, not task scores.")
+    L.append("Original attempts are preserved under `runs/`. A valid rerun under the")
+    L.append("same task/config is reported in the tables above. See `observations/E11-grader-answers-and-rerun-plan.md`.")
+    L.append("")
+    any_mf = False
+    for s in summaries:
+        for task, rp in s.get("machine_failures", []):
+            any_mf = True
+            rel = os.path.relpath(rp, ROOT).replace(chr(92), "/")
+            job_dir = os.path.dirname(os.path.dirname(rp))
+            valid = sorted(set(s["outcomes"]) & {task})
+            res = "valid rerun reported above" if valid else "**no valid rerun yet**"
+            L.append(f"- **{s['config']}** {task}: invalid attempt `{rel}` (job `{os.path.basename(job_dir)}`). Resolution: {res}.")
+    if not any_mf:
+        L.append("No machine-failure attempts found.")
+    L.append("")
+    L.append("## Per-task scores")
+    L.append("")
+    L.append("From `verifier/reward.txt` in the valid trial. 1 = all tests passed, 0 = not all passed.")
+    L.append("")
+    tasks_seen = sorted(set().union(*[set(s['outcomes']) for s in summaries])) if summaries else []
+    L.append("| Task | A | B | Best |")
+    L.append("|---|---|---|---|")
+    by_cfg = {s["config"]: s["outcomes"] for s in summaries}
+    for t in tasks_seen:
+        cells = []
+        for cfg in ("A", "B", "Best"):
+            v = by_cfg.get(cfg, {}).get(t)
+            cells.append("missing" if v is None else ("1" if v else "0"))
+        L.append(f"| {t} | {cells[0]} | {cells[1]} | {cells[2]} |")
+    L.append("")
     L.append("## Coverage")
     L.append("")
     for s in summaries:

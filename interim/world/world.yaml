@@ -1,12 +1,16 @@
 id: software/copperline-routing
-version: 1.0.1
+version: 1.0.3
 domain: software
 title: Copperline — payments platform with a model router
 context:
   summary: 'Copperline settles card transactions for Canadian merchants. Its engineers run an AI coding agent whose every
     model call goes through one router: the router picks a model tier per task by policy, enforces a floor on the paths that
     touch money, and falls back when a provider refuses. Spend is metered off the provider''s usage stream and shown on one
-    dashboard; every routing decision is written to an audit trail.'
+    dashboard; every routing decision is written to an audit trail. The design follows documented practice, not invention: a router configured
+    from a config file read at runtime is the shape LiteLLM''s router ships, and each provider names its
+    usage token fields its own way — Anthropic reports `cache_read_input_tokens` and `cache_creation_input_tokens`, OpenAI and
+    OpenRouter report `prompt_tokens_details.cached_tokens`. Prompt caches also expire: Anthropic''s default is 5 minutes measured
+    from the start of the request that wrote the entry.'
   owners: Composed components carry no owner field of their own (they accept only their declared props), so ownership is recorded
     here. Platform owns the agent sessions, the router and the decision trace. Finance platform owns the meter and the spend
     dashboard. The two vendors are outside the company and own nothing inside it, which is why nobody at Copperline can fix
@@ -126,7 +130,7 @@ components:
         for that call.
       owner: Finance platform
       quirks:
-      - Both vendors write here, and a vendor names its token fields its own way.
+      - 'Both vendors write here, and a vendor names its token fields its own way: Anthropic reports `cache_read_input_tokens`, OpenAI reports `prompt_tokens_details.cached_tokens`, as the providers'' own docs name them.'
 - id: usage-bucket
   use: builtin/object_store@1
   title: Usage event archive

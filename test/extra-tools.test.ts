@@ -30,5 +30,5 @@ test("E20: the 7-tool list is what the provider payload parsing returns", () => 
 test("E20: policy.yaml enables the same three tools", () => {
 	const p = loadPolicyFromString(readFileSync(new URL("../policy/policy.yaml", import.meta.url), "utf8"));
 	assert.deepEqual(p.recovery.extra_builtin_tools, ["grep", "find", "ls"]);
-	assert.equal(p.policy_version, "0.24.0");
+	assert.equal(p.policy_version, "0.25.0");
 });
