@@ -1,102 +1,94 @@
 # Copperline Router
 
-A model-routing plugin for the [Pi coding agent](https://pi.dev). Before each
-LLM call and for each sub-task, an **engine** suggests a (model, effort),
-a **policy** decides and enforces floors, and every switch is **priced against
-the warm prompt cache** before it happens. Every decision is one JSONL line,
-explained by `/route`, summarised in an end-of-task receipt, and routing turns
-off with one command.
+A plugin for the [Pi coding agent](https://pi.dev) harness, tuned for
+SWE-rebench tasks on Harbor with Groq `gpt-oss-120b`.
 
-Status: **Phases 0-5 built** (Phase 2 blocked, see below). The plugin runs
-locally under Pi with routing on: it decides between calls, prices every
-switch, traces each decision, and explains itself via `/route`.
-106 unit tests pass. Loading it inside Harbor is still unproven (KNOWN_GAPS
-G9/G10).
+Before each LLM call and for each sub-task, an **engine** suggests a model,
+a **policy** decides and enforces floors, and every switch is **priced
+against the warm prompt cache** before it happens. Every decision is one
+JSONL line, explained by `/route`, summarized in an end-of-task receipt,
+and routing turns off with one command.
 
-    docker/run.sh sh -c 'node --experimental-strip-types --test test/*.test.ts'
-    docker/run.sh pi -e /repo/src/index.ts --provider openrouter --model "liquid/lfm-3-1.7b:free" -p "..."
+**Version: policy 0.24.0** (frozen 2026-12-12). Tuning task reward 1 at
+0.24.0. See `SUBMISSION.md` for the evidence and the freeze table.
 
+## What the harness adds
 
-Model pool (all free tier, three vendors; see `observations/models.md`):
+Beyond routing, the plugin fixes harness failures measured on real runs:
 
-| Role | Model |
+| Addition | What it does |
 |---|---|
-| strong | `nvidia/nemotron-3-ultra-550b-a55b:free` |
-| mid | `particle-ai/particle-1:free` |
-| cheap | `liquid/lfm-3-1.7b:free` |
-
-All three verified to issue a real tool call through Pi. Note that every free
-model prices at 0 / 0, so the free tier proves the plumbing but **cannot**
-demonstrate cost savings — see KNOWN_GAPS G6.
+| Recovery | One more attempt after an invalid tool call, a channel leak or a dropped stream, within per-kind caps (6) and a consecutive cap (3). A good tool call resets the counters. |
+| grep / find fallback | Pi's built-in grep needs ripgrep and find needs fd; the task containers have neither. The plugin registers its own `grep`/`find` with the same names and schemas and runs system `grep -rn` / `find`. The backend is traced per call. |
+| Unknown-tool classifier | `Model called <name> tool which was not enabled` and `attempted to call tool '<name>' which was not in request.tools` are recoverable, answered with the real tool list. Before this, such a stop silently ended a run. |
+| Tool list line | One system-prompt line naming the real request tools, so the model stops inventing `python`/`sed`/`search`. Built from the request, never hard-coded. |
+| Syntax check | `python -m py_compile <file>` (argv, no shell) after every successful `.py` edit; a failure is appended to the tool result with the compiler's error line. |
+| Finish reminder | One message before a normal stop when a file's last syntax check failed, or when edits had no bash call after them. |
+| Read cap | A tool result is capped to a share of the model's per-minute limit (0.25), not a fixed 2,000 tokens. The old fixed cap hid the middle of every file (G42, closed). |
 
 ## Install
 
-    cp .env.example .env     # then fill in OPENROUTER_API_KEY
+    cp .env.example .env     # fill in GROQ_API_KEY (both tiers run on Groq)
     docker build -f docker/Dockerfile -t copperline-pi:1.8.0 .
+
+Each user creates their own key: Groq at https://console.groq.com. Never
+share a key, and never proxy another user's key.
 
 ## Run
 
-One command for a local routed run:
+Local routed run inside the sandbox (Pi runs **only** in Docker — CLAUDE.md
+rule 1):
 
-    docker/run.sh pi -e /repo/src/index.ts --provider openrouter --model "liquid/lfm-3-1.7b:free" -p "<your task>"
+    docker/run.sh pi -e /repo/src/index.ts --provider groq --model "openai/gpt-oss-120b" -p "<your task>"
 
-One command for a Harbor run (config A, B or Best):
+Harbor run. The ids file needs the `swe-rebench/` prefix (see
+`runs/heldout-ids.txt`); `HELDOUT.md` itself is unchanged:
 
-    scripts/run_config.sh Best HELDOUT.md
+    scripts/run_config.sh A     runs/heldout-ids.txt
+    scripts/run_config.sh B     runs/heldout-ids.txt
+    scripts/run_config.sh Best  runs/heldout-ids.txt
+
+Configs:
+
+| Config | Model | Routing |
+|---|---|---|
+| `A` | `groq/openai/gpt-oss-120b` (strong) | OFF, pinned |
+| `B` | `groq/openai/gpt-oss-20b` (cheap) | OFF, pinned |
+| `Best` | `groq/openai/gpt-oss-120b` (strong) | ON |
+| `BestCheap` | `groq/openai/gpt-oss-20b` (cheap) | ON (tuning proof only) |
+
+In `A` and `B` the plugin still loads and logs; it only stops deciding.
+Turns are set with `MAX_TURNS` (default 20; the re-bench used 50):
+
+    MAX_TURNS=50 scripts/run_config.sh Best runs/heldout-ids.txt
 
 Other entry points:
 
     docker/run.sh                                        # shell in the sandbox
     docker/run.sh sh -c 'node --experimental-strip-types --test test/*.test.ts'
     docker/run.sh node --experimental-strip-types scripts/gen_policy_md.ts
-    python3 scripts/count_requests.py --all              # provider requests per run
-    python3 scripts/make_results.py                      # RESULTS.md from runs/
-
-Pi runs **only** inside this container. It has no permission system and its
-extensions run with full OS access, so the host home directory is never
-mounted. See CLAUDE.md rule 1.
+    node --experimental-strip-types scripts/gen_policy_md.ts --check   # POLICY.md up to date?
+    py -3 scripts/count_requests.py --all              # provider requests per run
+    py -3 scripts/make_results.py                      # RESULTS.md from runs/ + traces/
 
 ## Pinned versions
 
 | Thing | Version | Where it is checked |
 |---|---|---|
-| Pi | `@earendil-works/pi-coding-agent@1.8.0` | `docker/Dockerfile` ARG `PI_VERSION` |
-| Node | v22.23.5, from `node:22-bookworm-slim` pinned by digest `sha256:be979e55…`. Pi's floor is >= 22.19.0 | `docker/Dockerfile` |
-| Image | `copperline-pi:1.8.0`, manifest `sha256:b8a99f53…` | `docker build` output |
-| Harbor | **0.28.0** (`uv tool install "harbor==0.28.0"`) | `scripts/run_config.sh` checks it at run time and warns on a mismatch |
-| Adapter | Harbor's **pre-integrated `pi` agent** (`harbor/agents/installed/pi.py`), driven with `--ak`/`--ae`/`--mounts`. No custom adapter was written. | `observations/E5-harbor-load.md` |
+| Pi | 1.8.0 | `scripts/run_config.sh` (`PI_VERSION`) |
+| Harbor | 0.28.0 | `scripts/run_config.sh` (`HARBOR_EXPECTED`) |
+| Policy | 0.24.0 | `policy/policy.yaml`, `POLICY.md` |
 
-Verified from inside the built image on 2026-12-08: Pi 1.8.0, Node v22.23.5,
-git 2.39.5, Python 3.11.2, running as non-root `uid=1000(node)`.
+## Layout
 
-Exact resolved versions as reported from inside the image:
-`observations/00-env.md`.
+    policy/policy.yaml   single source of truth for every rule
+    POLICY.md            generated from it (never edit by hand)
+    src/                 the Pi extension and its core modules
+    test/                unit tests (node --test)
+    scripts/             run_config.sh, gen_policy_md.ts, make_results.py
+    observations/        raw evidence, one file per experiment
+    runs/, traces/       Harbor outputs and JSONL decision records
 
-## Credits
-
-- [Pi](https://github.com/earendil-works/pi) — the harness, pinned at 1.8.0.
-  Its bundled `docs/` (extensions, models-configuration, settings, compaction)
-  is the source for the hook contracts and the reasoning-replay behaviour cited
-  in DESIGN.md.
-- [Harbor](https://docs.harborframework.com) 0.28.0 — evaluation harness. Its
-  pre-integrated `pi` adapter is used unmodified; we read its source to learn
-  how it installs Pi and exports `PI_CODING_AGENT_DIR`.
-- [uv](https://github.com/astral-sh/uv) 0.13.13 — installed with the owner's
-  approval solely to run Harbor, which needs Python >= 3.12 (this host has
-  3.11). It manages its own Python and does not touch the system one.
-- **Pi's sub-agent example**: not used. `src/subtask.ts` is written from the
-  documented extension API rather than adapted from the bundled example; if any
-  of that example is later copied in, it will be credited here with the lines
-  taken.
-- **`pi-jev-router` (Jev): not used.** Two reasons, in order. It routes
-  **once per session** (v0.5.0), which cannot express the per-call and
-  sub-task levels this project is required to have. And its published
-  prompt-injection behaviour is the thing we deliberately defend against with
-  floors applied after the engine, so adopting it as engine 2 would remove the
-  contrast the project is trying to measure. Engine 2 is instead a hosted
-  decision model behind the same `Engine` interface.
-- Everything in `src/`, `policy/`, `scripts/` and `test/` is ours.
-
-## Reading order
-
-`CLAUDE.md` (rules) → `DEVELOPMENT_PLAN.md` (phases) → `DESIGN.md` → `POLICY.md`.
+`vendor/` holds the mounted toolchain (Node + Pi). It is not tracked: it is
+built on the host by `scripts/build_toolchain.sh` and mounted read-only into
+each task container.

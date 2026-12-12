@@ -1,16 +1,28 @@
 # Secrets — never commit
 .env
+.env.*
+!.env.example
 *.key
 *.pem
+*.p12
+credentials.json
+secrets.yaml
 
 # Node
 node_modules/
 npm-debug.log*
+.pnpm-store/
+.npm/
 
 # Python
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
+.ruff_cache/
+
+# Mounted toolchain (built on the host, never committed)
+vendor/
 
 # Large run artefacts (keep the directories + their summaries, drop the bulk)
 runs/**/*.tar
@@ -18,20 +30,11 @@ runs/**/*.tar.gz
 runs/**/logs/
 runs/**/workspace/
 runs/**/*.patch.raw
+runs/**/agent/pi.txt
+runs/**/agent/pi/sessions/
+traces/harbor/**/decisions.jsonl
 
-# Local scratch
-/work/
-*.tmp
+# Editor / OS
 .DS_Store
-
-# Agent tooling local state (not project artefacts)
-.omc/
-.claude/settings.local.json
-# Pi local state, but keep a deliberately committed project extension config
-# (Phase 2 may load the plugin via .pi/extensions/ — see observations/E5).
-.pi/*
-!.pi/extensions/
-!.pi/settings.json
-
-# Mounted toolchain: 341MB of Node+Pi binaries, rebuildable with scripts/build_toolchain.sh
-vendor/
+Thumbs.db
+*.swp
