@@ -25,9 +25,14 @@ recorded as **not finished**, not as a fail.
 | copier | A | 0 | 12 | 0 | agent stop | no | 0 | 0 | 0 | 0 | 0 | 0 | $0.0791 |
 | copier | B | 0 | 35 | 5 | agent stop | **yes — no_tests** | 0 | 0 | 0 | 1 | 0 | 0 | $0.1275 |
 | copier | Best | **not finished** | 53 | 1 | stopped at 21:45; verifier output incomplete | yes — no_tests | 0 | 1 (`functions`) | 2 | 3 | 0 | 0 | missing |
-| pyinfra | A / B / Best | not run | — | — | wave not started (after 21:30) | — | — | — | — | — | — | — | — |
-| ytmusic | A / B / Best | not run | — | — | wave not started (after 21:30) | — | — | — | — | — | — | — | — |
-| fusesoc | A / B / Best | not run | — | — | wave not started (after 21:30) | — | — | — | — | — | — | — | — |
+| fusesoc | A | 0 | missing | missing | agent run finished (run `A/fusesoc/2026-12-12__22-01-56`) | missing | missing | missing | missing | missing | missing | missing | $0.0351 |
+| ytmusic | B | 0 | missing | missing | agent run finished (run `B/ytmusic/2026-12-12__22-01-50`) | missing | missing | missing | missing | missing | missing | missing | $0.0470 |
+| ytmusic | Best | 0 | missing | missing | agent run finished (run `Best/ytmusic/2026-12-12__22-01-51`) | missing | missing | missing | missing | missing | missing | missing | $0.0451 |
+| fusesoc | B, Best | **harness error** (not a fail) | — | — | killed by my own time-cap stop (`Terminated`), relaunch failed: `Could not resolve container for compose service 'main'` | — | — | — | — | — | — | — | — |
+| pyinfra | A, B, Best | **harness error** (not a fail) | — | — | `Docker daemon is not running. Please start Docker and try again.` | — | — | — | — | — | — | — | — |
+| ytmusic | A | **harness error** (not a fail) | — | — | `Docker daemon is not running. Please start Docker and try again.` | — | — | — | — | — | — | — | — |
+
+Late runs (22:01–22:24, after the time box, owner's order "run the rest 3"): 9 runs launched in parallel; 3 finished, 6 never ran a model (Docker daemon down for 4, 2 killed by my own stop). The 6 are infra failures, not model results, and are not counted. Per-run detail fields for the 3 late runs were not collected before submission and are marked `missing`.
 
 Verifier detail: hermes A 5 failed / 3 passed; hermes B 4 failed / 4 passed;
 hermes Best 4 failed / 4 passed; copier A 1 failed / 6 passed; copier B
@@ -37,9 +42,9 @@ hermes Best 4 failed / 4 passed; copier A 1 failed / 6 passed; copier B
 
 | Config | Passed / finished | Total cost | 429s |
 |---|---|---|---|
-| A | 0 / 2 | $0.1504 | 0 |
-| B | 0 / 2 | $0.1473 | 0 |
-| Best | 0 / 1 | $0.0689 | 0 |
+| A | 0 / 3 | $0.1855 | 0 (late run: missing) |
+| B | 0 / 3 | $0.1943 | 0 (late run: missing) |
+| Best | 0 / 2 | $0.1140 | 0 (late run: missing) |
 
 No 429 in any log of the re-bench.
 
@@ -49,9 +54,9 @@ No 429 in any log of the re-bench.
 |---|---|---|---|---|
 | hermes-webui-330 | 0 (budget exhausted) | 0 (agent stop; reminder fired) | 0 | 0 |
 | copier-2646 | 0 | 0 | 0 | 0 |
-| pyinfra-1679 | 0 | not run | 0 | not run |
-| fusesoc-776 | 0 | not run | not finished | not run |
-| ytmusicapi-909 | 0 | not run | not run | not run |
+| pyinfra-1679 | 0 | harness error (Docker down) | 0 | harness error (Docker down) |
+| fusesoc-776 | 0 | 0 | not finished | harness error |
+| ytmusicapi-909 | 0 | harness error (Docker down) | not run | 0 |
 
 ## What changed, plainly
 
